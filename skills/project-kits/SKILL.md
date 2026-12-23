@@ -33,7 +33,7 @@ Use this when the work needs specialist knowledge or a tool that no kit covers, 
 3. Read each candidate at its original source, including its scripts. A listing in a skill directory or a high star count is not a safety check.
 4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. If you found several, name them in the same offer. Offer each one once per session.
 5. When the user agrees, install it for all projects:
-   - Skill: check whether `~/.claude/skills/<name>` exists. If it does not, run `npx skills@latest add <owner>/<repo> --skill <name> -g`. If it does, that command would replace the installed skill, so follow "Wrap a skill or a repo as a plugin".
+   - Skill: check whether `~/.claude/skills/<name>` exists. If it does not, run `npx skills@latest add <owner>/<repo> --skill <name> -g`. If it does, read it. If it is the same skill, you do not need to install it. If it is a different skill, that command would replace it, so follow "Wrap a skill or a repo as a plugin".
    - Plugin: run `claude plugin install <name>@<marketplace>`.
    - MCP server: write its definition to `mcp.json`, as "Sort something new" describes.
 6. Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`.

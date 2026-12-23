@@ -118,7 +118,7 @@ Then run `kits sync`, and `kits add pcb` in the projects that need it. Claude as
 
 ## Skills with the same name
 
-Two skills with the same name cannot both be in `~/.claude/skills`. To have both, wrap one as a plugin. Claude Code puts the plugin's name in front of its skills, so they no longer clash.
+Two skills with the same name cannot both be in `~/.claude/skills`, and installing the second one replaces the first. To have both, wrap one as a plugin. Claude Code puts the plugin's name in front of its skills, so they no longer clash.
 
 For example, `dickwu/apple-design-skill` and `emilkowalski/skills` both have a skill called `apple-design`. To wrap the second one, make a folder for your own marketplace, such as `~/.config/my-marketplace`, and create `.claude-plugin/marketplace.json` in it:
 
@@ -170,6 +170,8 @@ You can also wrap all the skills in a repo as one plugin. They then share a pref
 ```
 
 `path` is the folder that contains the skill folders. Run `/plugin install vercel@my-marketplace`, and the skills load as `vercel:react-best-practices` and so on. The part after the colon is the skill's folder name in the repo.
+
+Then add `vercel@my-marketplace` to a kit, as in the section above. If you already installed some of these skills one by one, you now have two copies, so delete the ones in `~/.claude/skills` and take their names out of your kits.
 
 A plugin's skills turn on and off together. If you need only a few of them, wrap those one by one.
 

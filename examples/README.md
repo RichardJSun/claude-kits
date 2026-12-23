@@ -6,7 +6,7 @@ A kit does not install anything. Add the kits you want to your `~/.claude/kits/k
 
 ## Skills
 
-Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g` installs it for all projects, and `kits sync` then switches it off until a kit turns it on.
+Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g` installs it for all projects, and `kits sync` then switches it off until a kit turns it on. Look in `~/.claude/skills` first: if you already have a different skill with that name, the command replaces it.
 
 | Skill | Source |
 | --- | --- |

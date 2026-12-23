@@ -1,6 +1,6 @@
 {
   "name": "kits",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Turn groups of skills, plugins and MCP servers on per project, and keep them off everywhere else",
   "author": {
     "name": "RichardJSun"
