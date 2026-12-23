@@ -1012,6 +1012,17 @@ class Kits(unittest.TestCase):
         self.assertNotIn("marketplace add", out)
         self.assertNotIn("plugin install", out)
 
+    def test_passwords_in_a_source_are_not_printed(self):
+        self.install("draw", plugins=[])
+        self.sources({"draw": {"sourceType": "git", "sourceUrl": "https://me:hunter2@git.acme.com/x/y.git"}},
+                     {"tools": {"source": "url", "url": "https://acme.com/m.json?token=hunter2"}})
+        self.team(self.TEAM)
+        r = self.run_kits("add", "repo:site")
+        self.assertIn("draw (yours: https://git.acme.com/x/y.git, repo: acme/skills), lint@tools (yours: https://acme.com/m.json, ", r.stdout)
+        self.assertNotIn("hunter2", r.stdout + r.stderr)
+        self.catalog({"site": {"about": "s", "skills": ["draw"], "plugins": ["lint@tools"]}})
+        self.assertNotIn("hunter2", self.run_kits("share", "site").stdout + (self.p / ".claude/kits.json").read_text())
+
     def test_two_spellings_of_a_source_are_the_same(self):
         self.install("draw", "react-a", plugins=["lint@tools"])
         self.sources({"draw": "acme/skills", "react-a": {"sourceType": "gitlab", "source": "acme/x", "sourceUrl": "https://gitlab.com/acme/x.git"}},

@@ -590,7 +590,9 @@ def own_sources():
     skills = {name: address(skill) for name, skill in load(SKILL_LOCK).get("skills", {}).items()}
     markets = {name: next(filter(None, map(m["source"].get, ("repo", "url", "path"))), None)
                for name, m in load(MARKETPLACES).items()}
-    return ({name: short_source(source or UNKNOWN) for name, source in found.items()} for found in (skills, markets))
+    # A URL can hold a password or token, before the host or after a `?`, and `kits` prints these sources.
+    return ({name: short_source(re.sub(r"(?<=://)[^/@]*@|[?#].*", "", source or UNKNOWN)) for name, source in found.items()}
+            for found in (skills, markets))
 
 
 def share(checkout, kits, names):
