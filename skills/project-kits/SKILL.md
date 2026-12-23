@@ -32,7 +32,7 @@ Use this when the work needs specialist knowledge or a tool that no kit covers, 
 2. Compare them with `kits.json`. Search results often repeat a skill that a kit already has under another name.
 3. Read each candidate at its original source, including its scripts. A listing in a skill directory or a high star count is not a safety check.
 4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. Offer each one once per session.
-5. When the user agrees, install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, write its definition to `mcp.json` as "Sort something new" describes.
+5. When the user agrees, check whether `~/.claude/skills/<name>` exists. If it does, `skills add` would replace that skill, so wrap the new one as a plugin, as "Sort something new" describes. Otherwise install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, write its definition to `mcp.json` as "Sort something new" describes.
 6. Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`.
 7. Run `kits sync`, which switches skills and plugins off everywhere. Then, for an MCP server too, run `kits add <kit>`, which turns the kit on in this project, and tell the user when it works, as in "Set up a project".
 
