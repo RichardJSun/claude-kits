@@ -15,7 +15,7 @@ CATALOG = {
     "web": {"about": "b", "detect": ["vite.config.*"], "skills": ["react-a", "shared"]},
     "rev": {"about": "c", "detect": ["*.i64"], "skills": ["re-a"], "mcp": ["ida"]},
 }
-# Mimics the real CLI: local-scope servers per directory, error on duplicate add and on missing remove.
+# Mimics the real CLI: servers in local scope (per directory) or user scope, error on duplicate add and on missing remove.
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys, fcntl
 from pathlib import Path
@@ -26,9 +26,10 @@ with open(str(db) + ".lock", "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     d = json.loads(db.read_text()) if db.exists() else {}
     s = d.setdefault("projects", {}).setdefault(os.getcwd(), {}).setdefault("mcpServers", {})
+    if a[-2:] == ["--scope", "user"]: s = d.setdefault("mcpServers", {})
     if a[:2] == ["mcp", "add-json"]:
         if a[2] in s: sys.exit(f"MCP server {a[2]} already exists in local config")
-        s[a[2]] = json.loads(a[3])
+        s[a[2]] = {"type": "stdio", "args": [], "env": {}, **json.loads(a[3])}
     elif a[:2] == ["mcp", "remove"]:
         if a[2] not in s: sys.exit(f"No MCP server found with name: {a[2]}")
         del s[a[2]]
@@ -278,6 +279,16 @@ class Kits(unittest.TestCase):
     def held(self, cwd=None):
         return json.loads(self.run_kits("held", cwd=cwd or self.p).stdout)
 
+    def test_a_broken_record_does_not_turn_connectors_on(self):
+        self.catalog({"office": {"about": "o", "mcp": ["claude.ai Gmail"]}})
+        self.run_kits("add", "office", cwd=self.repo("other"))  # creates the owner ID
+        (self.p / ".claude").mkdir(exist_ok=True)
+        for text in ("{oops", "[]"):
+            (self.p / ".claude/kits.local.json").write_text(text)
+            self.assertEqual(self.held(), {"claude.ai Gmail": None})
+        (self.p / ".claude/kits.local.json").write_text("{oops")
+        self.assertNotEqual(self.run_kits("add", "office", ok=False).returncode, 0)  # never overwrites the file
+
     def test_connectors_are_off_unless_their_kit_is_on(self):
         self.catalog({"mail": {"about": "a", "mcp": ["claude.ai Gmail"]},
                       "office": {"about": "b", "needs": ["mail"], "mcp": ["claude.ai Google Docs"]}})
@@ -346,6 +357,103 @@ class Kits(unittest.TestCase):
         self.run_kits("add", "ios")
         self.assertEqual(self.servers(), set())
         self.assertNotIn("re-a", self.local()["skillOverrides"])
+
+    # --- global kits
+    def settings(self):
+        return json.loads((self.home / ".claude/settings.json").read_text())
+
+    def user_servers(self):
+        db = self.home / ".claude.json"
+        return json.loads(db.read_text()).get("mcpServers", {}) if db.exists() else {}
+
+    def install(self, *skills, plugins=()):
+        for s in skills:
+            (self.home / ".claude/skills" / s).mkdir(parents=True)
+            (self.home / ".claude/skills" / s / "SKILL.md").write_text("x")
+        (self.home / ".claude/plugins").mkdir()
+        (self.home / ".claude/plugins/installed_plugins.json").write_text(json.dumps({"plugins": {p: [] for p in plugins}}))
+
+    def test_global_kits_are_on_everywhere_with_the_kits_they_need(self):
+        self.install("swift-a", "shared", "react-a", "re-a", "tidy", plugins=["glass@m", "fmt@m"])
+        self.catalog({**CATALOG, "ios": {**CATALOG["ios"], "global": True, "needs": ["rev"]},
+                      "tools": {"about": "t", "global": True, "skills": ["tidy"], "plugins": ["fmt@m", "typo@m"]}})
+        (self.home / ".claude/settings.json").write_text(json.dumps(
+            {"skillOverrides": {"swift-a": "user-invocable-only"}, "enabledPlugins": {"glass@m": False}}))
+        out = self.run_kits("sync").stdout
+        self.assertEqual(self.settings()["skillOverrides"], {"react-a": "user-invocable-only"})  # "shared" is in ios too
+        self.assertEqual(self.settings()["enabledPlugins"], {"glass@m": True, "fmt@m": True, "typo@m": False})
+        self.assertEqual(set(self.user_servers()), {"ida"})
+        self.assertIn("not installed (renamed or removed?): typo@m", out)
+        self.assertEqual(self.run_kits("sync").returncode, 0)  # a second run has nothing to add
+        listed = self.run_kits("list").stdout
+        for line in ("+ ios", "+ rev", "+ tools", "  web"):
+            self.assertIn(line, listed)
+
+    def test_kit_that_is_no_longer_global_is_switched_off_again(self):
+        self.catalog({**CATALOG, "rev": {**CATALOG["rev"], "global": True}})
+        self.run_kits("sync")
+        self.catalog(CATALOG)
+        self.assertIn("turned off everywhere: ida", self.run_kits("sync").stdout)
+        self.assertEqual(self.settings()["skillOverrides"]["re-a"], "user-invocable-only")
+        self.assertEqual(self.user_servers(), {})
+
+    def test_sync_keeps_a_user_server_that_it_cannot_restore(self):
+        for server in ({"command": "ida", "env": {"KEY": "newer"}}, {"command": "other"}):
+            (self.home / ".claude.json").write_text(json.dumps({"mcpServers": {"ida": server, "mine": {"command": "m"}}}))
+            self.assertIn("Still on everywhere", self.run_kits("sync").stdout)
+            self.assertEqual(self.user_servers(), {"ida": server, "mine": {"command": "m"}})
+
+    def test_sync_moves_a_user_server_into_the_kits_folder(self):
+        mine = {"type": "http", "url": "https://x", "headers": {"Key": "k"}}
+        (self.home / ".claude.json").write_text(json.dumps({"mcpServers": {"mine": mine}}))
+        self.catalog({"tools": {"about": "t", "mcp": ["mine"]}})
+        self.assertNotIn("not installed", self.run_kits("sync").stdout)
+        self.assertEqual(self.user_servers(), {})
+        self.assertEqual(json.loads((self.kits / "mcp.json").read_text()), {"ida": {"command": "ida"}, "mine": mine})
+        self.assertEqual((self.kits / "mcp.json").stat().st_mode & 0o777, 0o600)
+        self.run_kits("add", "tools")
+        self.assertEqual(self.servers(), {"mine"})
+
+    def test_global_server_that_is_only_in_user_scope_is_not_missing(self):
+        (self.home / ".claude.json").write_text('{"mcpServers": {"mine": {"command": "m"}}}')
+        self.catalog({"tools": {"about": "t", "global": True, "mcp": ["mine"]}})
+        self.assertNotIn("not installed", self.run_kits("sync").stdout)
+        self.assertEqual(self.user_servers(), {"mine": {"command": "m"}})
+
+    def test_global_connector_is_not_held(self):
+        self.catalog({"tools": {"about": "t", "global": True, "mcp": ["claude.ai Context7"]},
+                      "office": {"about": "o", "mcp": ["claude.ai Gmail", "claude.ai Context7"]}})
+        self.assertEqual(self.held(), {"claude.ai Gmail": None})
+        self.run_kits("add", "office")
+        self.assertNotIn("Context7", self.run_kits("remove", "office").stdout)
+
+    def test_project_commands_refuse_a_global_kit(self):
+        self.catalog({**CATALOG, "ios": {**CATALOG["ios"], "global": True}})
+        for command in ("add", "remove", "dismiss"):
+            self.assertIn("On in every project", self.run_kits(command, "ios", "web", ok=False).stderr)
+        self.assertEqual(self.local(), {})
+
+    def test_kit_that_was_on_here_before_it_became_global_can_be_removed(self):
+        self.run_kits("add", "ios")
+        self.catalog({**CATALOG, "ios": {**CATALOG["ios"], "global": True}})
+        self.run_kits("remove", "ios")
+        self.assertEqual(self.local(), {})
+
+    def test_hook_treats_a_global_kit_as_neither_an_offer_nor_a_match(self):
+        self.catalog({**CATALOG, "ios": {**CATALOG["ios"], "global": True}})
+        (self.p / "Package.swift").write_text("")
+        self.git(self.p, "add", "."); self.git(self.p, "commit", "-qm", "x")
+        self.assertIn("No kit matches this project", self.run_kits("hook").stdout)
+
+    def test_sync_lists_what_is_in_no_kit_once_there_is_a_global_kit(self):
+        self.install("swift-a", "loose", "hidden", plugins=["glass@m"])
+        (self.home / ".claude/settings.json").write_text(json.dumps(
+            {"skillOverrides": {"hidden": "off"}, "enabledPlugins": {"extra@m": True, "unused@m": False}}))
+        self.assertNotIn("in no kit", self.run_kits("sync").stdout)
+        self.catalog({**CATALOG, "tools": {"about": "t", "global": True}})
+        out = self.run_kits("sync").stdout
+        self.assertIn("in no kit, skills: loose\n", out)
+        self.assertIn("in no kit, plugins: extra@m\n", out)
 
     # --- suggestions
     def test_project_without_a_kit_gets_the_new_kit_note_once_it_has_commits(self):
