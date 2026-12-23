@@ -15,8 +15,8 @@ A hook runs at the start of each session. If its note says that kits match, foll
 
 1. In the project, run `kits detect`. It prints the kits whose `detect` patterns match a file, then the kits that have no patterns.
 2. Choose the detected kits that fit, plus any that the user's task needs. Add few kits, because each one adds text to every session in the project. `kits list` describes them all.
-3. When the user agrees, run `kits add <kit>...`. If they turn down a kit, run `kits dismiss <kit>...`. If they want no more offers in this project, run `kits dismiss` without a name. No answer is not a no. To undo a dismissal, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
-4. Tell the user which kits are on and when they work. A note after the command says if the reload happens by itself. Otherwise pass on the reload step that `add` prints.
+3. When the user agrees, run `kits add <kit>...`. If they turn down a kit, run `kits dismiss <kit>...`. If they want no more offers in this project, run `kits dismiss` without a name. If they do not answer, do not dismiss the kit. To undo a dismissal, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
+4. Tell the user which kits are on and when the change takes effect. If the result of `kits add` comes with a note that the plugin runs `/reload-plugins` by itself, follow that note. If there is no such note, pass on the reload step that `kits add` prints.
 
 `kits remove <kit>...` puts back the settings that the project had before the kit. In a git worktree, `add` and `remove` change the main checkout, and the kits then apply to all its worktrees.
 
@@ -31,35 +31,58 @@ Use this when the work needs specialist knowledge or a tool that no kit covers, 
 1. Look for candidates. Start with what is already installed. Then run `npx autoskills@latest --dry-run` in the project root. It is a third-party tool that needs Node. It reads the project's stack, lists matching skills and writes nothing. After that, try `npx skills@latest find <topic>`, the user's plugin marketplaces and the web.
 2. Compare them with `kits.json`. Search results often repeat a skill that a kit already has under another name.
 3. Read each candidate at its original source, including its scripts. A listing in a skill directory or a high star count is not a safety check.
-4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. Offer each one once per session.
-5. When the user agrees, check whether `~/.claude/skills/<name>` exists. If it does, `skills add` would replace that skill, so wrap the new one as a plugin, as "Sort something new" describes. Otherwise install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, write its definition to `mcp.json` as "Sort something new" describes.
+4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. If you found several, name them in the same offer. Offer each one once per session.
+5. When the user agrees, install it for all projects:
+   - Skill: check whether `~/.claude/skills/<name>` exists. If it does not, run `npx skills@latest add <owner>/<repo> --skill <name> -g`. If it does, that command would replace the installed skill, so follow "Wrap a skill or a repo as a plugin".
+   - Plugin: run `claude plugin install <name>@<marketplace>`.
+   - MCP server: write its definition to `mcp.json`, as "Sort something new" describes.
 6. Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`.
-7. Run `kits sync`, which switches skills and plugins off everywhere. Then, for an MCP server too, run `kits add <kit>`, which turns the kit on in this project, and tell the user when it works, as in "Set up a project".
+7. Run `kits sync`, which switches the skills and plugins in `kits.json` off everywhere. Then run `kits add <kit>`, which turns the kit on in this project. Tell the user when the change takes effect, as in step 4 of "Set up a project".
 
-If a skill fits only this one project, install it in the project (`skills add` without `-g`) and leave the catalog alone. The new files show up in git, so tell the user.
+If a skill fits only this one project, install it in the project (`skills add` without `-g`) and do not add it to `kits.json`. The new files show up in git, so tell the user.
 
 ## Sort something new
 
-New skills and plugins are on everywhere at first. If one is useful in nearly every project, leave it. Otherwise add its name to a kit in `kits.json`, then run `kits sync`. `sync` also lists catalog names that are no longer installed. If an update renamed a skill, fix the name in `kits.json`, because the renamed skill is on everywhere until you do.
+New skills and plugins are on everywhere at first. If one is useful in nearly every project, leave it. Otherwise add its name to a kit in `kits.json`, then run `kits sync`. `sync` also lists catalog names that are no longer installed. If an update renamed a skill, fix the name in `kits.json` and run `kits sync` again, because the renamed skill is on everywhere until you do.
 
-For an MCP server, put its definition in `~/.claude/kits/mcp.json` (mode 600, because it can hold keys) as `{"<name>": {"type": "stdio", "command": "..."}}`, and add its name to a kit's `mcp` list. If it is set up for all projects, remove it there with `claude mcp remove <name> --scope user`.
+For an MCP server, put its definition in `~/.claude/kits/mcp.json` (mode 600, because it can hold keys) as `{"<name>": {"type": "stdio", "command": "..."}}`, and add its name to a kit's `mcp` list. If the server is also in user scope, run `claude mcp remove <name> --scope user`, or it stays on everywhere.
 
-In a project where the changed kit is already on, run `kits add <kit>` again. `sync` changes only the global settings.
-
-If a new skill has the same name as an installed one, do not replace the installed one. Wrap the new one as a plugin, so that it loads as `<plugin>:<skill>`. Add this entry to `plugins` in the user's own marketplace (`.claude-plugin/marketplace.json` in a folder that they added with `claude plugin marketplace add <folder>`; create one if they have none). Then run `claude plugin install <plugin>@<marketplace>`, and list that name under `plugins` in the kit.
-
-```json
-{
-  "name": "<plugin>",
-  "description": "<skill> from <owner>/<repo>",
-  "source": { "source": "git-subdir", "url": "https://github.com/<owner>/<repo>", "path": "<folder that holds SKILL.md>" },
-  "skills": ["."]
-}
-```
-
-If `SKILL.md` is in the top folder of the repo, use `"source": { "source": "github", "repo": "<owner>/<repo>" }`.
+`kits sync` changes only the global settings. In a project where the changed kit is already on, also run `kits add <kit>` again.
 
 For reference files, such as datasheets or a brand guide, write a small skill in `~/.claude/skills` that names their folder and says when to read them. Then add that skill to a kit and run `kits sync`.
+
+## Wrap a skill or a repo as a plugin
+
+Do this when a new skill has the same name as an installed one, so that both can stay. It is also a way to install all the skills in a repo as one plugin. The skills load as `<plugin>:<skill>`.
+
+1. Find the user's own marketplace. `claude plugin marketplace list` shows it with a local folder as its source. Do not edit a marketplace that comes from GitHub or a URL. If they have none, create one in a folder that they agree to, and run `claude plugin marketplace add <folder>` after step 2.
+2. Add an entry to `plugins` in its `.claude-plugin/marketplace.json`. The example shows the whole file, for a new marketplace. Choose a short `<plugin>` name that says where the skill comes from or what it is for.
+
+   ```json
+   {
+     "name": "<marketplace>",
+     "owner": { "name": "<user>" },
+     "plugins": [
+       {
+         "name": "<plugin>",
+         "description": "<skill> from <owner>/<repo>",
+         "source": { "source": "git-subdir", "url": "https://github.com/<owner>/<repo>", "path": "<folder>" },
+         "skills": ["."]
+       }
+     ]
+   }
+   ```
+
+   | To wrap | Use |
+   | --- | --- |
+   | One skill | `path`: the folder that holds `SKILL.md` |
+   | One skill in the top folder of its repo | `"source": { "source": "github", "repo": "<owner>/<repo>" }`, and keep `skills` |
+   | All the skills in a repo | `path`: the folder that contains the skill folders, usually `skills`. Keep `"skills": ["."]`. |
+
+3. Run `claude plugin install <plugin>@<marketplace>`.
+4. List `<plugin>@<marketplace>` under `plugins` in a kit and run `kits sync`. Then run `kits add <kit>` in the project that needs it.
+
+A plugin's skills turn on and off together. If the user needs only a few skills from a repo, wrap those one by one.
 
 ## Catalog fields
 

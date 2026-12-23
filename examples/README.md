@@ -6,7 +6,7 @@ A kit does not install anything. Add the kits you want to your `~/.claude/kits/k
 
 ## Skills
 
-Install a skill with `npx skills@latest add <source> --skill <name> -g`.
+Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g` installs it for all projects, and `kits sync` then switches it off until a kit turns it on.
 
 | Skill | Source |
 | --- | --- |
@@ -16,7 +16,7 @@ Install a skill with `npx skills@latest add <source> --skill <name> -g`.
 | `swiftui-expert-skill` | `AvdLee/SwiftUI-Agent-Skill` |
 | `vercel-react-best-practices`, `vercel-composition-patterns`, `vercel-react-native-skills` | `vercel-labs/agent-skills` |
 
-`emilkowalski/skills` also has a skill named `apple-design`, which is about motion on the web. Both install to the same folder. To have both, wrap one of them as a plugin, as ["Skills with the same name"](../README.md#skills-with-the-same-name) explains.
+The `apple-design` skill from `dickwu/apple-design-skill` covers Apple's design guidelines. `emilkowalski/skills` has a different skill with the same name, which is about motion on the web. To have both, wrap one of them as a plugin, as ["Skills with the same name"](../README.md#skills-with-the-same-name) explains.
 
 ## Plugins
 

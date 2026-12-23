@@ -10,18 +10,18 @@ When no kit matches a project that uses a specialist stack, such as a game engin
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/), which runs the `kits` command, git 2.31 or later, and macOS or Linux. Windows is not supported.
+You need macOS or Linux, git 2.31 or later, and [uv](https://docs.astral.sh/uv/), which runs the `kits` command.
 
 ```
 /plugin marketplace add RichardJSun/claude-kits
 /plugin install kits@claude-kits
 ```
 
-The plugin has four parts: a `kits` command, a `project-kits` skill that teaches Claude to use it, a hook that checks at the start of each session whether a kit matches, and a [mod](https://code.claude.com/docs/en/plugins/mods/overview) that loads the new plugins and MCP servers after Claude changes a kit.
+The plugin has four parts: a `kits` command, a `project-kits` skill that teaches Claude to use it, a hook that checks at the start of each session whether the project's files match a kit, so that Claude can offer it, and a [mod](https://code.claude.com/docs/en/plugins/mods/overview) that reloads plugins after Claude turns a kit on or off.
 
 Start a new session and ask Claude: "Load the project-kits skill and sort my setup into kits."
 
-Claude lists what you have installed and proposes which items stay on everywhere and which go into kits. When you agree, it backs up your settings and MCP server definitions to `~/.claude/kits/backup/`, writes your kits to `~/.claude/kits/kits.json`, and switches everything in them off. Start a new session afterwards.
+Claude lists what you have installed and proposes which items stay on everywhere and which go into kits. When you agree, it backs up your settings and MCP server definitions to `~/.claude/kits/backup/`, writes your kits to `~/.claude/kits/kits.json`, and switches everything in them off. Start a new session afterwards. From then on, Claude offers the kits that match each project you open.
 
 ## Use
 
@@ -30,13 +30,15 @@ Tell Claude what you want, for example "turn on the web kit", and it runs these 
 | Command | What it does |
 | --- | --- |
 | `kits list` | Shows every kit and which ones are on in this project |
-| `kits detect` | Shows the kits that match the files in this project |
+| `kits detect` | Shows the kits that match the files in this project, then the kits that have no `detect` patterns |
 | `kits add web` | Turns a kit on for this project |
 | `kits remove web` | Turns it off and restores the settings that this project had before |
 | `kits dismiss web` | Stops the offer for this project; without a kit name, stops every offer in this project |
 | `kits sync` | Switches the skills and plugins in `kits.json` off globally; projects that have a kit on keep it. MCP servers work differently, as "Write a kit" explains. |
 
 The plugin does not add `kits` to your shell. To type the commands yourself, clone this repo and link the file into a folder on your `PATH`, for example with `ln -s "$PWD/kits" ~/.local/bin/kits`. Otherwise, ask Claude to run them.
+
+When Claude turns a kit on or off, its skills change at once. Plugins and added MCP servers change when Claude's reply ends, because the mod then runs `/reload-plugins`. In a long conversation, Claude Code can ask you to confirm by typing `/reload-plugins --force`. If you run `kits` yourself, or your organization blocks mods, run `/reload-plugins` yourself. An MCP server that you turn off keeps running in open sessions until you start a new one.
 
 To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
 
@@ -79,7 +81,7 @@ Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run 
 | `plugins` | Names as `claude plugin list` shows them. For a plugin from your claude.ai account, list both `<name>@synced` (terminal) and `<name>@inline` (desktop app). |
 | `mcp` | Names of servers in `~/.claude/kits/mcp.json` |
 
-For an MCP server, the definition moves out of Claude Code's own settings and into `~/.claude/kits/mcp.json`. Turning the kit on adds the server to that project, and turning it off removes it. This is because Claude Code can switch a server off in one project at a time, but not in all of them at once.
+For an MCP server, the definition moves out of Claude Code's own settings and into `~/.claude/kits/mcp.json`. Turning the kit on adds the server to that project, and turning it off removes it. This is because Claude Code has no setting that switches a server off everywhere and still lets one project turn it on.
 
 The setup does this for the servers that you put in kits. To move one later, add its name to a kit's `mcp` list and its definition to `mcp.json`:
 
@@ -118,7 +120,7 @@ Then run `kits sync`, and `kits add pcb` in the projects that need it. Claude as
 
 Two skills with the same name cannot both be in `~/.claude/skills`. To have both, wrap one as a plugin. Claude Code puts the plugin's name in front of its skills, so they no longer clash.
 
-For example, two repos publish a skill called `apple-design`. To wrap the one from `emilkowalski/skills`, make a folder for your own marketplace, such as `~/.config/my-marketplace`, and create `.claude-plugin/marketplace.json` in it:
+For example, `dickwu/apple-design-skill` and `emilkowalski/skills` both have a skill called `apple-design`. To wrap the second one, make a folder for your own marketplace, such as `~/.config/my-marketplace`, and create `.claude-plugin/marketplace.json` in it:
 
 ```json
 {
@@ -139,14 +141,37 @@ For example, two repos publish a skill called `apple-design`. To wrap the one fr
 }
 ```
 
-`path` is the folder that holds `SKILL.md`. If that is the top folder of the repo, use `"source": { "source": "github", "repo": "<owner>/<repo>" }`. Then install it:
+You choose the plugin's `name`, and it becomes the prefix. `path` is the folder in the repo that holds `SKILL.md`, and `"skills": ["."]` tells Claude Code to look for skills there. If `SKILL.md` is in the top folder of the repo, keep `skills` and use `"source": { "source": "github", "repo": "<owner>/<repo>" }`.
+
+Then install it:
 
 ```
 /plugin marketplace add ~/.config/my-marketplace
 /plugin install apple-motion@my-marketplace
 ```
 
-The skill is now `apple-motion:apple-design`. In a kit, list `apple-motion@my-marketplace` under `plugins`.
+The skill is now `apple-motion:apple-design`. To put it in a kit, list `apple-motion@my-marketplace` under the kit's `plugins`, run `kits sync`, and then run `kits add` in the projects that need it. To wrap another skill later, add an entry to `plugins` in the same file and install it.
+
+## Wrap a whole repo
+
+You can also wrap all the skills in a repo as one plugin. They then share a prefix, and a kit lists them as one item. Add an entry like this to `plugins` in your `marketplace.json`:
+
+```json
+{
+  "name": "vercel",
+  "description": "Skills from vercel-labs/agent-skills",
+  "source": {
+    "source": "git-subdir",
+    "url": "https://github.com/vercel-labs/agent-skills",
+    "path": "skills"
+  },
+  "skills": ["."]
+}
+```
+
+`path` is the folder that contains the skill folders. Run `/plugin install vercel@my-marketplace`, and the skills load as `vercel:react-best-practices` and so on. The part after the colon is the skill's folder name in the repo.
+
+A plugin's skills turn on and off together. If you need only a few of them, wrap those one by one.
 
 ## Files it changes
 
@@ -164,24 +189,25 @@ In a git worktree, the kits apply to the main checkout and all its worktrees.
 
 ## Limits
 
-- Detection looks three folders deep and at no more than 5,000 files and folders. Outside a git repo it looks only at the top folder.
-- Skills change at once. Plugins and added MCP servers change when Claude's reply ends, because the mod then runs `/reload-plugins`. In a long conversation, Claude Code can ask you to confirm the reload with `--force`. If you run `kits` yourself, or your organization blocks mods, run `/reload-plugins` yourself.
-- An MCP server that you turn off keeps running in open sessions. Start a new session to stop it.
-- `claude -p` and Agent SDK sessions use the kits that are on, but get no offer, because nobody is there to answer.
+- The search for files that match a kit goes three folders deep and covers no more than 5,000 files and folders. Outside a git repo it covers only the top folder.
+- `claude -p` and Agent SDK sessions use the kits that are on, but Claude does not offer kits there, because nobody is there to answer.
 - Skills and plugins that you install later are on everywhere until you add them to a kit and run `kits sync`. For an MCP server, follow the steps in "Write a kit".
+- Kits do not cover the connectors from your claude.ai account, such as Gmail. They load in every project. To block one in every project, add `{ "serverName": "claude.ai Gmail" }` to `deniedMcpServers` in `~/.claude/settings.json`, with the name that `/mcp` shows. A project cannot turn it on again. To turn one off in a single project, use `/mcp`.
 
 ## Uninstall
 
-1. Find the projects that use kits. Each one has a `.claude/kits.local.json` file. In each project, run `kits list`, then `kits remove` with the names of the kits that are on. Delete `kits.local.json` if it is still there.
+1. Find the projects that use kits. Each one has a `.claude/kits.local.json` file, and `find ~ -path '*/.claude/kits.local.json' 2>/dev/null` lists them. In each project, run `kits list`, then `kits remove` with the names of the kits that are on. Delete `kits.local.json` if it is still there.
 2. In `~/.claude/settings.json`, delete the `skillOverrides` entries for the skills in `kits.json`, and set the `enabledPlugins` entries for its plugins to `true`. A plugin without an entry is off. If Claude did the setup, `~/.claude/kits/backup/` shows the values from before.
 3. Add back the MCP servers in `mcp.json` with `claude mcp add-json <name> '<definition>' --scope user`.
 4. Run `/plugin uninstall kits@claude-kits` and delete `~/.claude/kits`.
 
 ## Tests
 
+Run these in the top folder of a clone of this repo:
+
 ```
 ./test_kits.py
 claude plugin test .
 ```
 
-The first command tests `kits`, and the second tests the mod. The tests use a temporary home folder and a fake `claude` command, so they do not touch your setup.
+The first command tests `kits`, with a temporary home folder and a stand-in for the `claude` command. The second tests the mod in a simulated session. Neither touches your setup.
