@@ -10,7 +10,7 @@
     {
       "name": "kits",
       "source": "./",
-      "description": "Turn groups of skills, plugins and MCP servers on per project, and keep them off everywhere else"
+      "description": "Turn groups of skills, plugins, MCP servers and claude.ai connectors on per project, and keep them off everywhere else"
     }
   ]
 }

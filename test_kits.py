@@ -275,6 +275,48 @@ class Kits(unittest.TestCase):
         self.assertIn("MCP servers turned off (ida): they keep running", self.run_kits("remove", "rev").stdout)
 
     # --- projects that other people wrote
+    def held(self, cwd=None):
+        return json.loads(self.run_kits("held", cwd=cwd or self.p).stdout)
+
+    def test_connectors_are_off_unless_their_kit_is_on(self):
+        self.catalog({"mail": {"about": "a", "mcp": ["claude.ai Gmail"]},
+                      "office": {"about": "b", "needs": ["mail"], "mcp": ["claude.ai Google Docs"]}})
+        self.assertEqual(self.held(), {"claude.ai Gmail": None, "claude.ai Google Docs": None})
+        self.assertEqual(self.held(self.home), {"claude.ai Gmail": None, "claude.ai Google Docs": None})
+        out = self.run_kits("add", "office", cwd=self.p).stdout
+        self.assertRegex(out, r"(?m)^Connectors \(claude\.ai Gmail, claude\.ai Google Docs\): on\.")
+        self.assertEqual(self.held(), {})
+        self.assertEqual(self.held(self.repo("other")), {"claude.ai Gmail": None, "claude.ai Google Docs": None})
+        self.assertFalse((self.p / ".claude/settings.local.json").exists())
+        out = self.run_kits("remove", "office", cwd=self.p).stdout
+        self.assertIn("Connectors turned off (claude.ai Gmail, claude.ai Google Docs)", out)
+        self.assertEqual(len(self.held()), 2)
+
+    def test_connector_stays_on_while_another_kit_has_it(self):
+        self.catalog({"mail": {"about": "a", "mcp": ["claude.ai Gmail"]}, "office": {"about": "b", "mcp": ["claude.ai Gmail"]}})
+        self.run_kits("add", "mail", "office", cwd=self.p)
+        self.assertNotIn("Connectors", self.run_kits("remove", "mail", cwd=self.p).stdout)
+        self.assertEqual(self.held(), {})
+
+    def test_connectors_and_servers_share_a_kit(self):
+        self.catalog({"mix": {"about": "a", "mcp": ["claude.ai Gmail", "ida"]}})
+        out = self.run_kits("add", "mix", cwd=self.p).stdout
+        self.assertIn("MCP servers (ida)", out)
+        self.assertEqual(self.servers(), {"ida"})
+
+    def test_sync_reads_connector_ids_from_the_desktop_app(self):
+        self.catalog({"mail": {"about": "a", "mcp": ["claude.ai Gmail"]}})
+        self.assertNotIn("not installed", self.run_kits("sync").stdout)
+        self.assertEqual(self.held(), {"claude.ai Gmail": None})
+        folder = self.home / "Library/Application Support/Claude/claude-code-sessions/account/org"
+        folder.mkdir(parents=True)
+        for n, record in enumerate([{"remoteMcpServersConfig": [{"name": "Gmail", "uuid": "old"}]},
+                                    {"remoteMcpServersConfig": [{"name": "Gmail", "uuid": "id-1"}]}, {"cwd": "/"}]):
+            (folder / f"local_{n}.json").write_text(json.dumps(record))
+            os.utime(folder / f"local_{n}.json", (n, n))
+        self.run_kits("sync")
+        self.assertEqual(self.held(), {"claude.ai Gmail": "id-1"})
+
     def test_launcher_does_not_run_the_projects_python(self):
         venv = self.p / ".venv/bin"; venv.mkdir(parents=True)
         (self.p / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")

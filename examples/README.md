@@ -6,7 +6,9 @@ A kit does not install anything. Add the kits you want to your `~/.claude/kits/k
 
 ## Skills
 
-Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g` installs it for all projects, and `kits sync` then switches it off until a kit turns it on. Look in `~/.claude/skills` first: if you already have a different skill with that name, the command replaces it.
+Before you install a skill, look in `~/.claude/skills`. If you already have a different skill with the same name, the install command replaces it.
+
+Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g` installs it for all projects, and `kits sync` then switches it off until a kit turns it on.
 
 | Skill | Source |
 | --- | --- |
@@ -29,4 +31,4 @@ Install a plugin with `/plugin install <name>@<marketplace>`. Add its marketplac
 | `taste-skill` | `Leonxlnx/taste-skill` |
 | `liquid-glass-skills` | `haider-nawaz/liquid-glass-skill` |
 
-The `blender` kit names an MCP server. Its definition goes in `~/.claude/kits/mcp.json`, as "Write a kit" in the [main README](../README.md#write-a-kit) explains.
+The `blender` kit names an MCP server, such as [the one from Blender's developers](https://projects.blender.org/lab/blender_mcp). Its definition goes in `~/.claude/kits/mcp.json`, as "Write a kit" in the [main README](../README.md#write-a-kit) explains.

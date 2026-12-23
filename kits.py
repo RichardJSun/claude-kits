@@ -11,6 +11,7 @@ kits add <kit>...      turn kits on for this project
 kits remove <kit>...   turn kits off for this project
 kits dismiss [<kit>...]  stop suggesting these kits for this project, or any kit if you name none
 kits sync              switch everything in kits.json off globally, and report names that are not installed
+kits held              claude.ai connectors that are in a kit but off here, as JSON for the mod
 kits hook              SessionStart hook: suggest kits that match and are not on, or a new kit if none match
 """
 import fcntl, fnmatch, json, os, re, secrets, subprocess, sys, tempfile
@@ -25,6 +26,10 @@ CATALOG = CONFIG / "kits/kits.json"
 MCP = CONFIG / "kits/mcp.json"
 # A random ID that marks the records we wrote, so that a record shipped inside someone else's repo is ignored.
 OWNER = CONFIG / "kits/owner"
+# {connector name: the ID that the Claude desktop app uses as its server name}
+CONNECTOR_IDS = CONFIG / "kits/connectors.json"
+DESKTOP_SESSIONS = HOME / "Library/Application Support/Claude/claude-code-sessions"
+CONNECTOR = "claude.ai "  # how Claude Code starts the name of a connector from the user's claude.ai account
 SETTINGS = ".claude/settings.local.json"
 # What kits did in this project: {"on": [kit], "dismissed": [kit], "servers": [MCP server we added],
 # "previous": {settings block: {item: the value before we turned it on, or null}}}
@@ -46,7 +51,11 @@ def save(path, data):
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError:  # the sandbox can protect this file but not its folder
+        os.unlink(tmp)
+        raise
 
 
 def load_record(root):
@@ -75,6 +84,19 @@ def with_needs(kits, names):
             out.add(name)
             queue += kits[name].get("needs", [])
     return out
+
+
+def connectors(kits, names):
+    return {m for k in with_needs(kits, names) for m in kits[k].get("mcp", []) if m.startswith(CONNECTOR)}
+
+
+def desktop_connector_ids():
+    """Read from the app's session records, the only place that has both the names and the IDs. The newest list wins."""
+    for path in sorted(DESKTOP_SESSIONS.glob("*/*/*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        servers = load(path).get("remoteMcpServersConfig")
+        if servers:
+            return {CONNECTOR + s["name"]: s["uuid"] for s in servers}
+    return {}
 
 
 def git(root, *args):
@@ -159,9 +181,12 @@ def change(root, kits, names, turn_on):
     def items(kit_names, key):
         return {i for k in with_needs(kits, kit_names) for i in kits[k].get(key, [])}
 
+    def servers_of(kit_names):  # the mod connects the connectors, so `claude mcp` never sees them
+        return items(kit_names, "mcp") - connectors(kits, kit_names)
+
     present = set(load(CLAUDE_JSON).get("projects", {}).get(str(root), {}).get("mcpServers", {}))
-    to_add = items(on, "mcp") - present
-    to_remove = (set(record["servers"]) - items(on, "mcp")) & present
+    to_add = servers_of(on) - present
+    to_remove = (set(record["servers"]) - servers_of(on)) & present
     if to_add - set(servers):
         sys.exit(f"No definition in {MCP} for: {', '.join(sorted(to_add - set(servers)))}. Nothing was changed.")
 
@@ -191,7 +216,8 @@ def change(root, kits, names, turn_on):
                 values[item] = value
         if not values:
             del settings[block]
-    save(root / SETTINGS, settings)
+    if settings != load(root / SETTINGS):
+        save(root / SETTINGS, settings)
     for server in sorted(to_add):
         mcp(root, "add-json", server, json.dumps(servers[server]))
     for server in sorted(to_remove):
@@ -199,7 +225,7 @@ def change(root, kits, names, turn_on):
 
     record["on"] = sorted(on)
     record["dismissed"] = sorted(set(record["dismissed"]) - on)
-    record["servers"] = sorted(set(record["servers"]) & items(on, "mcp"))
+    record["servers"] = sorted(set(record["servers"]) & servers_of(on))
     record["previous"] = {b: p for b, p in record["previous"].items() if p}
     save_record(root, record)
 
@@ -216,6 +242,12 @@ def change(root, kits, names, turn_on):
         print(f"MCP servers ({', '.join(sorted(to_add))}): run /reload-plugins. If one is still missing, start a new session.")
     if to_remove:
         print(f"MCP servers turned off ({', '.join(sorted(to_remove))}): they keep running in open sessions. Start a new session.")
+    if turn_on and connectors(kits, changed):
+        print(f"Connectors ({', '.join(sorted(connectors(kits, changed)))}): on. "
+              "If no note says that they are connected, start a new session.")
+    connectors_off = connectors(kits, changed) - connectors(kits, on)
+    if connectors_off:
+        print(f"Connectors turned off ({', '.join(sorted(connectors_off))}): they stay in open sessions. Start a new session.")
     if items(changed, "skills"):
         print("Personal skills: no reload needed.")
 
@@ -235,9 +267,11 @@ def sync(kits):
             # @synced and @inline plugins come from the claude.ai account, not from an install here.
             if p not in installed and not p.endswith(("@synced", "@inline")):
                 missing.append(p)
-    missing += [m for kit in kits.values() for m in kit.get("mcp", []) if m not in load(MCP)]
+    missing += [m for kit in kits.values() for m in kit.get("mcp", []) if m not in load(MCP) and not m.startswith(CONNECTOR)]
     missing += [n for kit in kits.values() for n in kit.get("needs", []) if n not in kits]
     save(path, settings)
+    if connectors(kits, kits):
+        save(CONNECTOR_IDS, {**load(CONNECTOR_IDS), **desktop_connector_ids()})
     print("Global settings updated.")
     if missing:
         print(f"In kits.json but not installed (renamed or removed?): {', '.join(missing)}")
@@ -279,6 +313,9 @@ def main():
                 print(f"{root}: will not suggest {', '.join(names) or 'any kit'}")
             else:
                 change(root, kits, names, cmd == "add")
+    elif cmd == "held":
+        ids = load(CONNECTOR_IDS)
+        print(json.dumps({name: ids.get(name) for name in sorted(connectors(kits, kits) - connectors(kits, active))}))
     elif cmd == "hook":
         # Headless runs (claude -p, Agent SDK) have nobody to answer the offer.
         if root in (HOME, CONFIG) or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
