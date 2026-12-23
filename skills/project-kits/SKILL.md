@@ -32,9 +32,9 @@ Use this when the work needs specialist knowledge or a tool that no kit covers, 
 2. Compare them with `kits.json`. Search results often repeat a skill that a kit already has under another name.
 3. Read each candidate at its original source, including its scripts. A listing in a skill directory or a high star count is not a safety check.
 4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. Offer each one once per session.
-5. When the user agrees, install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, follow "Sort something new".
+5. When the user agrees, install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, write its definition to `mcp.json` as "Sort something new" describes.
 6. Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`.
-7. For a skill or plugin, run `kits sync`, which switches it off everywhere. Then run `kits add <kit>`, which turns the kit on in this project, and pass on the reload step that it prints.
+7. Run `kits sync`, which switches skills and plugins off everywhere. Then, for an MCP server too, run `kits add <kit>`, which turns the kit on in this project, and pass on the reload step that it prints.
 
 If a skill fits only this one project, install it in the project (`skills add` without `-g`) and leave the catalog alone. The new files show up in git, so tell the user.
 
@@ -42,7 +42,9 @@ If a skill fits only this one project, install it in the project (`skills add` w
 
 New skills and plugins are on everywhere at first. If one is useful in nearly every project, leave it. Otherwise add its name to a kit in `kits.json`, then run `kits sync`. `sync` also lists catalog names that are no longer installed. If an update renamed a skill, fix the name in `kits.json`, because the renamed skill is on everywhere until you do.
 
-For an MCP server, put its definition in `~/.claude/kits/mcp.json` (mode 600, because it can hold keys) as `{"<name>": {"type": "stdio", "command": "..."}}`, add its name to a kit's `mcp` list, and remove it with `claude mcp remove <name> --scope user`.
+For an MCP server, put its definition in `~/.claude/kits/mcp.json` (mode 600, because it can hold keys) as `{"<name>": {"type": "stdio", "command": "..."}}`, and add its name to a kit's `mcp` list. If it is set up for all projects, remove it there with `claude mcp remove <name> --scope user`.
+
+In a project where the changed kit is already on, run `kits add <kit>` again. `sync` changes only the global settings.
 
 For reference files, such as datasheets or a brand guide, write a small skill in `~/.claude/skills` that names their folder and says when to read them. Then add that skill to a kit and run `kits sync`.
 

@@ -42,7 +42,7 @@ To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits
 
 ## Write a kit
 
-Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run `kits sync` after a change. The example below has three kits, and [`examples/kits.json`](examples/kits.json) has more.
+Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run `kits sync` after a change. In a project where the kit is already on, also run `kits add` with its name again, because `sync` changes only the global settings. The example below has three kits, and [`examples/kits.json`](examples/kits.json) has more.
 
 ```json
 {
