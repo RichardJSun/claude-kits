@@ -1,19 +1,55 @@
 {
-  "ui": {
-    "about": "Visual and interaction design on any platform",
+  "ui-base": {
+    "about": "Design on any platform: art direction, critique, UI research, stress tests",
+    "skills": [
+      "ui-ux-pro-max",
+      "ui-research",
+      "break-ui"
+    ],
+    "plugins": [
+      "frontend-design@claude-plugins-official",
+      "impeccable@impeccable"
+    ]
+  },
+  "ui-web": {
+    "about": "Web design: page art direction and copy, component polish",
+    "needs": [
+      "ui-base"
+    ],
+    "skills": [
+      "emil-design-eng"
+    ],
+    "plugins": [
+      "taste-skill@taste-skill"
+    ]
+  },
+  "ui-mobile": {
+    "about": "Mobile app design for iOS, Flutter and React Native, reviewed against Apple's HIG",
+    "needs": [
+      "ui-base"
+    ],
+    "skills": [
+      "apple-design"
+    ]
+  },
+  "ui-ios": {
+    "about": "Native Apple app design with SwiftUI, UIKit or AppKit: Liquid Glass and Apple's HIG",
+    "needs": [
+      "ui-mobile"
+    ],
     "detect": [
       "*.storyboard",
       "*.xib",
       "*.swift~import (SwiftUI|UIKit|AppKit)"
     ],
     "plugins": [
-      "frontend-design@claude-plugins-official"
+      "liquid-glass@liquid-glass-skills"
     ]
   },
   "web": {
     "about": "Web code: React/Next.js practices, Chrome DevTools",
     "needs": [
-      "ui"
+      "ui-web"
     ],
     "detect": [
       "next.config.*",
@@ -40,7 +76,7 @@
   "react-native": {
     "about": "React Native and Expo",
     "needs": [
-      "ui"
+      "ui-mobile"
     ],
     "detect": [
       "package.json~\"(react-native|expo)\""
@@ -50,7 +86,7 @@
     ]
   },
   "ios": {
-    "about": "Swift, SwiftUI, Xcode; add ui for design work",
+    "about": "Swift, SwiftUI, Xcode; add ui-ios for design work",
     "detect": [
       "*.xcodeproj",
       "*.xcworkspace",

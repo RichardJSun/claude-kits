@@ -53,7 +53,7 @@ For reference files, such as datasheets or a brand guide, write a small skill in
 ```json
 "web": {
   "about": "One line that says when to choose this kit",
-  "needs": ["ui"],
+  "needs": ["ui-web"],
   "detect": ["vite.config.*", "package.json~\"(react|vue)\""],
   "skills": ["vercel-react-best-practices"],
   "plugins": ["chrome-devtools-mcp@claude-plugins-official"],

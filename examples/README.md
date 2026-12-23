@@ -1,0 +1,32 @@
+# Example catalog
+
+[`kits.json`](kits.json) shows how kits can build on each other. The design kits are layers: `ui-web` and `ui-mobile` need `ui-base`, and `ui-ios` needs `ui-mobile`. The code kits sit on top, so turning on `web` also turns on `ui-web` and `ui-base`.
+
+A kit does not install anything. Copy the kits you want into `~/.claude/kits/kits.json`, install what they name, and delete the rest. `kits sync` lists the names that are not installed.
+
+## Skills
+
+Install a skill with `npx skills@latest add <source> --skill <name> -g`.
+
+| Skill | Source |
+| --- | --- |
+| `ui-ux-pro-max` | `nextlevelbuilder/ui-ux-pro-max-skill` |
+| `ui-research`, `break-ui`, `emil-design-eng` | `emilkowalski/skills` |
+| `apple-design` | `dickwu/apple-design-skill` |
+| `swiftui-expert-skill` | `AvdLee/SwiftUI-Agent-Skill` |
+| `vercel-react-best-practices`, `vercel-composition-patterns`, `vercel-react-native-skills` | `vercel-labs/agent-skills` |
+
+`emilkowalski/skills` also has a skill named `apple-design`, which is about motion on the web. Both install to the same folder, so you can have only one of them.
+
+## Plugins
+
+Install a plugin with `/plugin install <name>@<marketplace>`. Add its marketplace first with `/plugin marketplace add <source>`.
+
+| Marketplace | Source |
+| --- | --- |
+| `claude-plugins-official` | `anthropics/claude-plugins-official` |
+| `impeccable` | `pbakaus/impeccable` |
+| `taste-skill` | `Leonxlnx/taste-skill` |
+| `liquid-glass-skills` | `haider-nawaz/liquid-glass-skill` |
+
+The `blender` kit names an MCP server. Its definition goes in `~/.claude/kits/mcp.json`, as "Write a kit" in the [main README](../README.md#write-a-kit) explains.

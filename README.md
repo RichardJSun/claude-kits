@@ -42,17 +42,22 @@ To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits
 
 ## Write a kit
 
-Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run `kits sync` after a change. In a project where the kit is already on, also run `kits add` with its name again, because `sync` changes only the global settings. The example below has three kits, and [`examples/kits.json`](examples/kits.json) has more.
+Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run `kits sync` after a change. In a project where the kit is already on, also run `kits add` with its name again, because `sync` changes only the global settings. In the example below, `web` builds on `ui-web`, which builds on `ui-base`. The [example catalog](examples/README.md) has more kits and says where to get what they name.
 
 ```json
 {
-  "ui": {
-    "about": "Visual and interaction design on any platform",
+  "ui-base": {
+    "about": "Design on any platform",
     "plugins": ["frontend-design@claude-plugins-official"]
+  },
+  "ui-web": {
+    "about": "Web design: component polish",
+    "needs": ["ui-base"],
+    "skills": ["emil-design-eng"]
   },
   "web": {
     "about": "Web code: React practices, Chrome DevTools",
-    "needs": ["ui"],
+    "needs": ["ui-web"],
     "detect": ["vite.config.*", "package.json~\"(react|vue)\""],
     "skills": ["vercel-react-best-practices"],
     "plugins": ["chrome-devtools-mcp@claude-plugins-official"]
