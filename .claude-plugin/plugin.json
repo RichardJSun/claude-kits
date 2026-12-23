@@ -1,6 +1,6 @@
 {
   "name": "kits",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Turn groups of skills, plugins, MCP servers and claude.ai connectors on per project, and keep them off everywhere else",
   "author": {
     "name": "RichardJSun"

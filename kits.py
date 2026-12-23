@@ -59,7 +59,7 @@ def save(path, data, private=False):
 
 
 def load_record(root):
-    record = load(root / RECORD)
+    record = load(root / RECORD) if (root / RECORD).is_file() else {}  # a repo can ship a link to a device
     if not isinstance(record, dict) or not OWNER.exists() or record.get("owner") != OWNER.read_text():
         record = {}
     return {"on": [], "dismissed": [], "servers": [], "previous": {}, **record}
@@ -343,7 +343,7 @@ def main():
     checkout, root = find_roots()
     try:
         record = load_record(root)
-    except (OSError, ValueError):
+    except Exception:
         if cmd != "held":
             raise
         record = {"on": []}  # a broken record can come with a cloned repo, and must not turn connectors on

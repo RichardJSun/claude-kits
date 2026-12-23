@@ -283,10 +283,13 @@ class Kits(unittest.TestCase):
         self.catalog({"office": {"about": "o", "mcp": ["claude.ai Gmail"]}})
         self.run_kits("add", "office", cwd=self.repo("other"))  # creates the owner ID
         (self.p / ".claude").mkdir(exist_ok=True)
-        for text in ("{oops", "[]"):
-            (self.p / ".claude/kits.local.json").write_text(text)
+        record = self.p / ".claude/kits.local.json"
+        record.symlink_to("/dev/zero")
+        self.assertEqual(self.held(), {"claude.ai Gmail": None})
+        record.unlink()
+        for text in ("[]", "[" * 200_000, "{oops"):
+            record.write_text(text)
             self.assertEqual(self.held(), {"claude.ai Gmail": None})
-        (self.p / ".claude/kits.local.json").write_text("{oops")
         self.assertNotEqual(self.run_kits("add", "office", ok=False).returncode, 0)  # never overwrites the file
 
     def test_connectors_are_off_unless_their_kit_is_on(self):

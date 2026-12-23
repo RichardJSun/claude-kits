@@ -130,7 +130,7 @@ Connectors that you add on claude.ai, such as Gmail, load in every Claude Code p
 
 Use the exact name that `/mcp` or `claude mcp list` shows. A connector needs no entry in `mcp.json`. Then run `kits sync`. In new sessions, the connector is on only in projects that have the kit on. A project that already has the kit on does not need another `kits add`. The connector keeps working on claude.ai.
 
-To use one without turning its kit on, ask for it, for example "check my Gmail". The mod gives Claude a `connect` tool that turns one connector on for the current session. This works in every folder, including your home folder, where kits cannot be turned on.
+To use one without turning its kit on, ask for it, for example "check my Gmail". The mod gives Claude a `connect` tool that turns one connector on for the current session. This works in every folder, including your home folder, where only global kits are on.
 
 In the terminal, Claude Code does not connect to a connector that is off. The Claude desktop app connects to all of them, so the mod hides the tools of the ones that are off from Claude. Hiding works on macOS only.
 
@@ -242,11 +242,11 @@ In a git worktree, the kits apply to the main checkout and all its worktrees.
 - `claude -p` and Agent SDK sessions use the kits that are on, but Claude does not offer kits there, because nobody is there to answer.
 - Skills, plugins and MCP servers that you install later are on everywhere until you add them to a kit that is not global and run `kits sync`.
 - The mod is what keeps connectors off. If your organization blocks mods, all connectors are on. The same happens if `kits` fails when a session starts, for example because uv is missing, and Claude Code then shows a message.
-- Connectors in kits are also off in `claude -p` and Agent SDK sessions. If a scheduled job needs one, turn its kit on in the folder where the job runs. That cannot be your home folder, because kits cannot be turned on there.
+- Connectors in kits are also off in `claude -p` and Agent SDK sessions. If a scheduled job needs one, turn its kit on in the folder where the job runs. In your home folder, only global kits work.
 
 ## Uninstall
 
-1. Find the projects that use kits. Each one has a `.claude/kits.local.json` file, and `find ~ -path '*/.claude/kits.local.json' 2>/dev/null` lists them. In each project, run `kits list`, then `kits remove` with the names of the kits that are on. Delete `kits.local.json` if it is still there.
+1. Find the projects that use kits. Each one has a `.claude/kits.local.json` file, and `find ~ -path '*/.claude/kits.local.json' 2>/dev/null` lists them. In each project, run `kits list`, then `kits remove` with the names of the kits marked `*`. Delete `kits.local.json` if it is still there.
 2. In `~/.claude/settings.json`, delete the `skillOverrides` entries for the skills in `kits.json`, and set the `enabledPlugins` entries for its plugins to `true`. Keep the `enabledPlugins` entries, because an installed plugin without one is off. If Claude did the setup, use the values in `~/.claude/kits/backup/settings.json` instead, because some items may have been off before.
 3. Add back the MCP servers in `mcp.json` that are not in a global kit, with `claude mcp add-json <name> '<definition>' --scope user`.
 4. Run `/plugin uninstall kits@claude-kits` and delete `~/.claude/kits`. Your connectors are on again in new sessions.
