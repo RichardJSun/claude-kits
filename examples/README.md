@@ -2,7 +2,7 @@
 
 [`kits.json`](kits.json) shows how kits can build on each other. The design kits are layers: `ui-web` and `ui-mobile` need `ui-base`, and `ui-ios` needs `ui-mobile`. The code kits sit on top, so turning on `web` also turns on `ui-web` and `ui-base`.
 
-A kit does not install anything. Copy the kits you want into `~/.claude/kits/kits.json`, install what they name, and delete the rest. `kits sync` lists the names that are not installed.
+A kit does not install anything. Add the kits you want to your `~/.claude/kits/kits.json`, together with the kits in their `needs`. Then install the skills and plugins that they name, and run `kits sync`. It lists the names that are not installed. Install those too, or take them out of the kit.
 
 ## Skills
 
