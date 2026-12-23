@@ -6,7 +6,7 @@ Claude Code loads every enabled skill, plugin and MCP server in every project. T
 
 A kit is a named group, such as `web` or `ios`. When you start Claude in a project whose files match a kit, Claude offers to turn it on. If you say yes, the kit applies to that project only.
 
-When no kit matches a project that uses a specialist stack, such as a game engine or a PCB tool, Claude offers to look for skills that fit and make a new kit from them.
+When no kit matches a project that uses a specialist stack, such as a game engine or a PCB tool, Claude offers to look for skills that fit and make a new kit from them. The search uses `npx`, so it needs Node.
 
 ## Install
 
@@ -71,12 +71,12 @@ Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run 
 | `needs` | Other kits to turn on with this one. They turn off again when nothing needs them. |
 | `detect` | File names that show the kit fits. One match is enough. `pattern~regex` also checks the file's text. Without `detect`, Claude does not offer the kit at the start of a session, but you can still turn it on. |
 | `skills` | Folder names in `~/.claude/skills` |
-| `plugins` | Names as `claude plugin list` shows them |
+| `plugins` | Names as `claude plugin list` shows them. For a plugin from your claude.ai account, list both `<name>@synced` (terminal) and `<name>@inline` (desktop app). |
 | `mcp` | Names of servers in `~/.claude/kits/mcp.json` |
 
 For an MCP server, the definition moves out of Claude Code's own settings and into `~/.claude/kits/mcp.json`. Turning the kit on adds the server to that project, and turning it off removes it. This is because Claude Code can switch a server off in one project at a time, but not in all of them at once.
 
-The setup moves the servers you already have. To move one later, add its definition to `mcp.json` in the format that `claude mcp add-json` takes:
+The setup does this for the servers that you put in kits. To move one later, add its name to a kit's `mcp` list and its definition to `mcp.json`:
 
 ```json
 { "blender": { "type": "stdio", "command": "blender-mcp" } }
@@ -133,7 +133,7 @@ In a git worktree, the kits apply to the main checkout and all its worktrees.
 ## Uninstall
 
 1. Find the projects that use kits. Each one has a `.claude/kits.local.json` file. In each project, run `kits list`, then `kits remove` with the names of the kits that are on. Delete `kits.local.json` if it is still there.
-2. In `~/.claude/settings.json`, delete the `skillOverrides` and `enabledPlugins` entries for the items in `kits.json`. If Claude did the setup, `~/.claude/kits/backup/` shows the values from before.
+2. In `~/.claude/settings.json`, delete the `skillOverrides` entries for the skills in `kits.json`, and set the `enabledPlugins` entries for its plugins to `true`. A plugin without an entry is off. If Claude did the setup, `~/.claude/kits/backup/` shows the values from before.
 3. Add back the MCP servers in `mcp.json` with `claude mcp add-json <name> '<definition>' --scope user`.
 4. Run `/plugin uninstall kits@claude-kits` and delete `~/.claude/kits`.
 

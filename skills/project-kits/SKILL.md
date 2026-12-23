@@ -34,7 +34,7 @@ Use this when the work needs specialist knowledge or a tool that no kit covers, 
 4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. Offer each one once per session.
 5. When the user agrees, install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, follow "Sort something new".
 6. Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`.
-7. Run `kits sync`, which switches it off everywhere, then `kits add <kit>`, which turns it on in this project.
+7. For a skill or plugin, run `kits sync`, which switches it off everywhere. Then run `kits add <kit>`, which turns the kit on in this project, and pass on the reload step that it prints.
 
 If a skill fits only this one project, install it in the project (`skills add` without `-g`) and leave the catalog alone. The new files show up in git, so tell the user.
 
