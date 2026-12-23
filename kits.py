@@ -3,7 +3,7 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""Turn groups of Claude Code skills, plugins and MCP servers on per project.
+"""Turn groups of Claude Code skills, plugins, MCP servers and rules on per project.
 
 kits list              every kit, and which are on here
 kits detect            kits whose detect patterns match a file in this project
@@ -14,6 +14,7 @@ kits sync              apply kits.json: its items are off globally, except globa
 kits share <kit>...    write kits to this project's .claude/kits.json, for the people you share the repo with
 kits add repo:<kit>    turn on a kit from this project's .claude/kits.json, for this project only
 kits held              claude.ai connectors that are in a kit but off here, as JSON for the mod
+kits rules             the rules of the kits that are on here, as JSON for the mod
 kits hook              SessionStart hook: suggest kits that match and are not on, or a new kit if none match
 """
 import contextlib, fcntl, fnmatch, hashlib, json, os, re, secrets, subprocess, sys, tempfile
@@ -21,11 +22,15 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("kits")
 HOME = Path.home()
-CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").resolve()
+CONFIG_PATH = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")  # as Claude Code writes it, links included
+CONFIG = CONFIG_PATH.resolve()
 CLAUDE_JSON = (CONFIG if os.environ.get("CLAUDE_CONFIG_DIR") else HOME) / ".claude.json"
 # The user's own files. They stay outside the plugin folder, which every plugin update replaces.
 CATALOG = CONFIG / "kits/kits.json"
 MCP = CONFIG / "kits/mcp.json"
+# A rule in a kit is a file here, and the mod loads it where the kit is on. Claude Code itself loads the files in the
+# second folder, in every project. `sync` moves a rule to the folder that fits its kit.
+RULES, GLOBAL_RULES = CONFIG / "kits/rules", CONFIG / "rules"
 # A random ID that marks the records we wrote, so that a record shipped inside someone else's repo is ignored.
 OWNER = CONFIG / "kits/owner"
 # {connector name: the ID that the Claude desktop app uses as its server name}
@@ -54,6 +59,7 @@ KIT_NAME = r"(?=.{1,30}$)[A-Za-z0-9]+(-[A-Za-z0-9]+){0,2}"
 NAME = r"[A-Za-z0-9][\w.-]{0,63}"
 SOURCE = r"(?=.{1,200}$)(https://|git@)?[A-Za-z0-9][\w.-]*([:/][\w.-]+)+"
 CONNECTOR_NAME = r"claude\.ai [\w .&'()-]{1,60}"
+UNKNOWN = "unknown source"  # does not fit SOURCE, so it never gets into a repo's file or a command
 # settings block: (key in kits.json, value that turns an item on)
 BLOCKS = {"skillOverrides": ("skills", "on"), "enabledPlugins": ("plugins", True)}
 # How the names of plugins end that nobody installs: they come from the claude.ai account or from Claude Code itself.
@@ -155,6 +161,27 @@ def listed(kits, names, key):
     return {item for name in names for item in kits[name].get(key, [])}
 
 
+def rule_file(folder, rule):
+    return folder / f"{rule}.md"
+
+
+def is_global_rule(rule):
+    return rule_file(GLOBAL_RULES, rule).exists()
+
+
+def read_rule(rule):
+    """The text without the frontmatter, or None if there is no file in the kits folder or it is not UTF-8 text."""
+    try:
+        text = rule_file(RULES, rule).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return re.sub(r"\A---[ \t]*\n(?:.*?\n)??---[ \t]*(?:\n|\Z)", "", text, flags=re.S)
+
+
+def unreadable(rules):
+    return sorted(r for r in rules if not is_global_rule(r) and read_rule(r) is None)
+
+
 def is_personal(skill):
     return (CONFIG / "skills" / skill / "SKILL.md").exists()
 
@@ -176,6 +203,7 @@ def in_no_kit(kits):
              "plugins": set(load(CONFIG / "settings.json").get("enabledPlugins", {}))}
     on = {key: on_everywhere(kits, key, items) for key, items in found.items()}
     on["mcp"] = set(load(CLAUDE_JSON).get("mcpServers") or {})
+    on["rules"] = {p.relative_to(GLOBAL_RULES).with_suffix("").as_posix() for p in GLOBAL_RULES.rglob("*.md")}
     return {key: items - listed(kits, kits, key) for key, items in on.items()}
 
 
@@ -281,9 +309,9 @@ def record_to_change(root):
     return record
 
 
-def change(root, kits, names, turn_on):
+def change(root, kits, names, turn_on, repos=None):
     """Turns kits on or off in a project. Without names, it brings the kits that are on in line with kits.json, and keeps
-    what the user changed or deleted by hand."""
+    what the user changed or deleted by hand. `repos` is the new content of REPOS, saved once nothing can be refused."""
     record, settings, servers = record_to_change(root), load(root / SETTINGS), load(MCP)
     original = json.dumps(settings)
     before = set(record["on"])
@@ -309,6 +337,9 @@ def change(root, kits, names, turn_on):
     to_remove = ours - servers_of(on)
     if to_add - set(servers):
         sys.exit(f"No definition in {MCP} for: {', '.join(sorted(to_add - set(servers)))}. Nothing was changed.")
+    no_text = unreadable(items(set(names) & on, "rules"))
+    if no_text:
+        sys.exit(f"No readable text file in {RULES} for these rules: {', '.join(no_text)}. Nothing was changed.")
 
     # Record first, so that a run that stops halfway can be repeated or undone.
     record["on"], record["applied_to"] = sorted(before | on), None
@@ -319,6 +350,8 @@ def change(root, kits, names, turn_on):
         for item in sorted(items(on, key) - set(previous)):
             previous[item] = settings.get(block, {}).get(item)
     warnings = keep_out_of_git(root)
+    if repos is not None:
+        save(REPOS, repos)
     save_record(root, record)
 
     for block, (key, value) in BLOCKS.items():
@@ -375,6 +408,13 @@ def change(root, kits, names, turn_on):
     connectors_off = held & connectors(kits, changed) - connectors(kits, on | everywhere(kits))
     if connectors_off:
         print(f"Connectors turned off ({', '.join(sorted(connectors_off))}): they stay in open sessions. Start a new session.")
+    rules_on = sorted(r for r in items(changed & on, "rules") if not is_global_rule(r))
+    if rules_on:
+        print(f"Rules ({', '.join(rules_on)}): on. If no note says when they load, start a new session.")
+    rules_off = items(before & set(kits), "rules") - items(on | everywhere(kits), "rules")
+    rules_off = sorted(r for r in rules_off if not is_global_rule(r))
+    if rules_off:
+        print(f"Rules turned off ({', '.join(rules_off)}): if no note says when they go, start a new session.")
     if items(changed, "skills"):
         print("Personal skills: no reload needed.")
 
@@ -402,6 +442,36 @@ def refresh(kits):
         sys.exit("\n".join(["Some projects did not get the change to their kits:", *failed]))
 
 
+def move_rules(rules, source, target):
+    """Returns the rules that moved, and why the others have to stay. A link below either folder, or folders that lead to
+    the same place, can make two paths one file, so nothing is moved or deleted there."""
+    moved, stuck = [], []
+    is_shared = source.resolve().is_relative_to(target.resolve()) or target.resolve().is_relative_to(source.resolve())
+    for rule in sorted(rules):
+        old, new = rule_file(source, rule), rule_file(target, rule)
+        if not old.exists():
+            continue
+        if is_shared or any(rule_file(f, rule).resolve() != rule_file(f.resolve(), rule) for f in (source, target)):
+            stuck.append(f"{rule} (symbolic link)")
+            continue
+        try:
+            old.read_text(encoding="utf-8")
+            if not new.exists():
+                new.parent.mkdir(parents=True, exist_ok=True)
+                old.rename(new)
+            elif new.read_bytes() == old.read_bytes():
+                old.unlink()
+            else:
+                stuck.append(f"{rule} (different text in the two folders)")
+                continue
+            moved.append(rule)
+        except UnicodeDecodeError:
+            stuck.append(f"{rule} (not UTF-8 text)")
+        except OSError as error:
+            stuck.append(f"{rule} ({error.strerror})")
+    return moved, stuck
+
+
 def sync(kits):
     path = CONFIG / "settings.json"
     settings = load(path)
@@ -426,7 +496,7 @@ def sync(kits):
 
     servers = listed(kits, kits, "mcp") - connectors(kits, kits)
     servers_on = servers & listed(kits, stay_on, "mcp")
-    missing += sorted(servers - set(definitions) - set(user_servers))
+    missing += sorted(servers - set(definitions) - set(user_servers)) + unreadable(listed(kits, kits, "rules"))
     to_add = (servers_on - set(user_servers)) & set(definitions)
     extra = (servers - servers_on) & set(user_servers)
     to_save = extra - set(definitions)
@@ -446,6 +516,9 @@ def sync(kits):
         mcp(HOME, "add-json", server, json.dumps(definitions[server]), scope="user")
     for server in sorted(to_remove):
         mcp(HOME, "remove", server, scope="user")
+    rules, rules_on = listed(kits, kits, "rules"), listed(kits, stay_on, "rules")
+    now_on, stuck_off = move_rules(rules_on, RULES, GLOBAL_RULES)
+    now_off, stuck_on = move_rules(rules - rules_on, GLOBAL_RULES, RULES)
 
     print("Global settings updated. They apply to new sessions.")
     if to_add:
@@ -455,6 +528,12 @@ def sync(kits):
     if extra - to_remove:
         print(f"Still on everywhere, because the definition in user scope is not the one in {MCP}: "
               f"{', '.join(sorted(extra - to_remove))}")
+    if now_on:
+        print(f"Rules turned on everywhere, and moved to {GLOBAL_RULES}: {', '.join(now_on)}")
+    if now_off:
+        print(f"Rules turned off everywhere, and moved to {RULES}: {', '.join(now_off)}")
+    if stuck_on or stuck_off:
+        print(f"Rules not moved between {GLOBAL_RULES} and {RULES}: {', '.join(stuck_on + stuck_off)}")
     if missing:
         print(f"In a kit but not installed (renamed or removed?): {', '.join(missing)}")
     if stay_on:  # someone who has a global kit wants kits.json to describe the whole setup
@@ -504,20 +583,21 @@ def is_same_source(a, b):
 
 
 def own_sources():
-    """Where the user's skills and marketplaces come from, for those that other people can install too."""
+    """Where the user's skills and marketplaces come from. That can be a local folder, or not be known."""
     def address(skill):  # for a repo that is not on GitHub, `source` has only the path, without the host
         return skill.get({"github": "source", "gitlab": "sourceUrl", "git": "sourceUrl"}.get(skill.get("sourceType")))
 
     skills = {name: address(skill) for name, skill in load(SKILL_LOCK).get("skills", {}).items()}
-    markets = {name: m["source"].get("repo") or m["source"].get("url") for name, m in load(MARKETPLACES).items()}
-    return ({name: short_source(source) for name, source in found.items()
-             if source and re.fullmatch(SOURCE, short_source(source), re.ASCII)} for found in (skills, markets))
+    markets = {name: next(filter(None, map(m["source"].get, ("repo", "url", "path"))), None)
+               for name, m in load(MARKETPLACES).items()}
+    return ({name: short_source(source or UNKNOWN) for name, source in found.items()} for found in (skills, markets))
 
 
 def share(checkout, kits, names):
     refuse_links(checkout, TEAM)
     team, *sources = load_team(checkout)
-    own_skills, own_markets = own_sources()
+    own_skills, own_markets = ({name: source for name, source in own.items() if re.fullmatch(SOURCE, source, re.ASCII)}
+                               for own in own_sources())  # only sources that other people can install from
     not_shared, servers = set(), set()
     for name in sorted(with_needs(kits, names)):
         kit = kits[name]
@@ -548,13 +628,17 @@ def share(checkout, kits, names):
     if servers:
         print(f"MCP servers left out, because a definition can hold keys: {', '.join(sorted(servers))}. "
               "Put them in the project's .mcp.json, without keys.")
+    rules = listed(kits, with_needs(kits, names), "rules")
+    if rules:
+        print(f"Rules left out, because a repo has its own place for them: {', '.join(sorted(rules))}. "
+              "To share one, copy its file to the project's .claude/rules folder.")
     if git(checkout, "check-ignore", TEAM):
         print(f"Warning: git ignores {TEAM} in this project, so a commit will not include it.")
 
 
-def project_kits(kits, root):
+def project_kits(kits, root, repos=None):
     """The user's kits, and the repo kits that they turned on in this project."""
-    repo = load(REPOS).get(str(root), {}).get("kits", {})
+    repo = (load(REPOS) if repos is None else repos).get(str(root), {}).get("kits", {})
     return {**kits, **{REPO + name: {**kit, "needs": [REPO + n for n in kit["needs"]]} for name, kit in repo.items()}}
 
 
@@ -593,11 +677,11 @@ def some(offers):
 
 
 def accept(root, kits, team, names):
-    """Copies repo kits to the user's own folder, as they are in the repo at this moment."""
+    """The new content of REPOS, with a copy of these repo kits as they are in the repo at this moment."""
     repos, everything = load(REPOS), all_kits(kits)
     chosen = {**repos.get(str(root), {}).get("kits", {}), **{name: team[name] for name in with_needs(team, names)}}
     stays_on = sorted(i for key in ("skills", "plugins") for i in on_everywhere(everything, key, listed(chosen, chosen, key)))
-    save(REPOS, {**repos, str(root): {"kits": chosen, "on_everywhere": stays_on}})
+    return {**repos, str(root): {"kits": chosen, "on_everywhere": stays_on}}
 
 
 def forget(root):
@@ -615,9 +699,9 @@ def print_installs(kits, team, skill_sources, market_sources, names):
     own_skills, own_markets = own_sources()
     names = with_needs(team, names)
     for skill in sorted(listed(team, names, "skills")):
-        source, is_here = skill_sources.get(skill), is_personal(skill)
-        if is_here and source and not is_same_source(own_skills.get(skill, source), source):
-            differ.append(f"{skill} (yours: {own_skills[skill]}, repo: {source})")
+        source, is_here, own = skill_sources.get(skill), is_personal(skill), own_skills.get(skill, UNKNOWN)
+        if is_here and source and not is_same_source(own, source):
+            differ.append(f"{skill} (yours: {own}, repo: {source})")
         elif not is_here and source:
             commands.append(f"npx skills@latest add {source} --skill {skill} -g")
         elif not is_here:
@@ -653,6 +737,10 @@ def main():
                                          or cmd == "add" and not all(n.startswith(REPO) for n in names)):
         sys.exit(f"No kits yet. Create {CATALOG} (example: {SCRIPT.parent / 'examples/kits.json'}), "
                  "or ask Claude to load the project-kits skill and sort your setup into kits.")
+    bad_names = sorted(r for r in listed(kits, kits, "rules") if Path(r).is_absolute() or ".." in Path(r).parts)
+    if bad_names and cmd in ("add", "remove", "sync", "rules"):
+        sys.exit(f"{CATALOG} cannot have these rule names: {', '.join(bad_names)}. Nothing was changed. "
+                 f"Use the name of a file in {RULES}, without .md.")
     if cmd == "sync":
         with locked():
             sync(all_kits(kits))
@@ -661,6 +749,8 @@ def main():
     try:
         record = load_record(root)
     except Exception:
+        if cmd == "rules":  # the mod shows this message
+            sys.exit(f"{root / RECORD} cannot be read")
         if cmd != "held":
             raise
         record = {"on": []}  # a broken record can come with a cloned repo, and must not turn connectors on
@@ -712,10 +802,8 @@ def main():
                 print(f"{root}: will not suggest {', '.join(names) or 'any kit'}")
             else:
                 repo_names = [n[len(REPO):] for n in names if n.startswith(REPO)]
-                if cmd == "add" and repo_names:
-                    record_to_change(root)
-                    accept(root, kits, team, repo_names)
-                change(root, project_kits(kits, root), names, cmd == "add")
+                repos = accept(root, kits, team, repo_names) if cmd == "add" and repo_names else None
+                change(root, project_kits(kits, root, repos), names, cmd == "add", repos)
                 if cmd == "add":
                     print_installs(kits, team, *sources, repo_names)
                 else:
@@ -723,6 +811,12 @@ def main():
     elif cmd == "held":
         ids = load(CONNECTOR_IDS)
         print(json.dumps({name: ids.get(name) for name in sorted(connectors(kits, kits) - connectors(here, active))}))
+    elif cmd == "rules":
+        # Claude Code loads the rules in the other folder. `replaces` is where a rule was when an open session loaded it.
+        rules = sorted(r for r in listed(here, active, "rules") if not is_global_rule(r))
+        print(json.dumps({"unreadable": unreadable(rules), "files": [
+            {"path": str(rule_file(RULES, r)), "replaces": str(rule_file(CONFIG_PATH / "rules", r)), "content": text}
+            for r in rules if (text := read_rule(r)) is not None]}))
     elif cmd == "hook":
         # Headless runs (claude -p, Agent SDK) have nobody to answer the offer.
         if root in (HOME, CONFIG) or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):

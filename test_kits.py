@@ -483,6 +483,189 @@ class Kits(unittest.TestCase):
         self.assertIn("in no kit, skills: loose\n", out)
         self.assertIn("in no kit, plugins: extra@m\n", out)
 
+    # --- rules
+    def rule(self, folder, name, text):
+        f = self.home / ".claude" / folder / f"{name}.md"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        return f
+
+    def rules(self, cwd=None):
+        return json.loads(self.run_kits("rules", cwd=cwd).stdout)
+
+    def test_rule_loads_only_where_its_kit_is_on(self):
+        self.catalog({"rev": {"about": "r", "rules": ["reversing"]}, "deep": {"about": "d", "needs": ["rev"]}})
+        f = self.rule("kits/rules", "reversing", "---\npaths: ['*.c']\n---\n# Reversing\n---\nCheck twice.\n")
+        self.assertEqual(self.rules(), {"unreadable": [], "files": []})
+        self.assertIn("Rules (reversing): on.", self.run_kits("add", "deep").stdout)
+        self.assertEqual(self.rules(), {"unreadable": [], "files": [{
+            "path": str(f), "replaces": str(self.home / ".claude/rules/reversing.md"), "content": "# Reversing\n---\nCheck twice.\n"}]})
+        self.assertEqual(self.rules(self.home), {"unreadable": [], "files": []})
+        self.git(self.p, "commit", "-q", "--allow-empty", "-m", "x")
+        self.git(self.p, "worktree", "add", "-q", str(self.home / "tree"))
+        self.assertEqual(len(self.rules(self.home / "tree")["files"]), 1)
+        self.assertIn("Rules turned off (reversing): ", self.run_kits("remove", "deep").stdout)
+        self.assertEqual(self.rules(), {"unreadable": [], "files": []})
+
+    def test_rule_stays_while_another_kit_has_it(self):
+        self.catalog({"a": {"about": "a", "rules": ["r"]}, "b": {"about": "b", "rules": ["r"]}})
+        self.rule("kits/rules", "r", "text")
+        self.run_kits("add", "a", "b")
+        self.assertNotIn("Rules", self.run_kits("remove", "a").stdout)
+        self.assertEqual(len(self.rules()["files"]), 1)
+        self.assertIn("Rules turned off (r)", self.run_kits("remove", "b").stdout)
+        self.assertNotIn("Rules", self.run_kits("remove", "b").stdout)  # it is off already
+
+    def test_rule_without_a_file_is_refused_and_later_reported(self):
+        self.catalog({"rev": {"about": "r", "rules": ["reversing"], "skills": ["re-a"]}})
+        r = self.run_kits("add", "rev", ok=False)
+        self.assertIn("for these rules: reversing. Nothing was changed.", r.stderr)
+        self.assertEqual(self.local(), {})
+        f = self.rule("kits/rules", "reversing", "text")
+        self.run_kits("add", "rev")
+        f.unlink()
+        self.assertEqual(self.rules(), {"unreadable": ["reversing"], "files": []})
+        self.assertRegex(self.run_kits("sync").stdout, r"not installed .*reversing")
+
+    def test_sync_moves_a_rule_to_the_folder_that_fits_its_kit(self):
+        self.catalog({"rev": {"about": "r", "rules": ["team/reversing"]}})
+        old = self.rule("rules", "team/reversing", "text")
+        new = self.home / ".claude/kits/rules/team/reversing.md"
+        self.assertRegex(self.run_kits("sync").stdout, r"Rules turned off everywhere, .*: team/reversing\n")
+        self.assertEqual((old.exists(), new.read_text()), (False, "text"))
+        self.assertNotIn("Rules", self.run_kits("sync").stdout)
+        self.catalog({"rev": {"about": "r", "rules": ["team/reversing"], "global": True}})
+        self.assertRegex(self.run_kits("sync").stdout, r"Rules turned on everywhere, .*: team/reversing\n")
+        self.assertEqual((old.read_text(), new.exists()), ("text", False))
+        self.assertEqual(self.rules(), {"unreadable": [], "files": []})  # Claude Code loads it by itself
+
+    def test_sync_loses_no_rule_when_both_folders_have_it(self):
+        self.catalog({"rev": {"about": "r", "rules": ["same", "differs", "linked"]}})
+        for name, there in {"same": "text", "differs": "other"}.items():
+            self.rule("rules", name, "text")
+            self.rule("kits/rules", name, there)
+        (self.home / "dotfile.md").write_text("mine")
+        (self.home / ".claude/rules/linked.md").symlink_to("../../dotfile.md")
+        out = self.run_kits("sync").stdout
+        self.assertRegex(out, r"Rules turned off everywhere, .*: same\n")
+        self.assertRegex(out, r"Rules not moved .*: differs \(different text in the two folders\), linked \(symbolic link\)\n")
+        self.assertEqual((self.home / ".claude/rules/differs.md").read_text(), "text")
+        self.assertEqual((self.home / ".claude/kits/rules/differs.md").read_text(), "other")
+        self.assertEqual((self.home / ".claude/rules/linked.md").read_text(), "mine")
+        self.run_kits("add", "rev")
+        self.assertEqual([Path(f["path"]).stem for f in self.rules()["files"]], ["same"])  # Claude Code loads the others
+
+    def test_sync_deletes_no_rule_that_both_paths_lead_to(self):
+        rules, kit_rules, shared = self.home / ".claude/rules", self.kits / "rules", self.home / "shared"
+        layouts = {
+            "one folder is a link": lambda: (rules.mkdir(), kit_rules.symlink_to(rules)),
+            "both are links": lambda: (shared.mkdir(), rules.symlink_to(shared), kit_rules.symlink_to(shared)),
+            "subfolder is a link": lambda: ((kit_rules / "team").mkdir(parents=True), rules.mkdir(), (rules / "team").symlink_to(kit_rules / "team")),
+            "subfolder is a link to elsewhere": lambda: (shared.mkdir(), rules.mkdir(), (rules / "team").symlink_to(shared)),
+            "kits folder is below the other": lambda: ((rules / "sub").mkdir(parents=True), kit_rules.symlink_to(rules / "sub")),
+            "link in the kits folder": lambda: ((rules / "team").mkdir(parents=True), (kit_rules / "team").mkdir(parents=True),
+                                                (kit_rules / "team/r.md").symlink_to(rules / "team/r.md")),
+        }
+        for name, make in layouts.items():
+            for is_global in (False, True):
+                with self.subTest(name, is_global=is_global):
+                    make()
+                    f = rules / "team/r.md"
+                    f.parent.mkdir(exist_ok=True)
+                    f.write_text("mine")
+                    self.catalog({"rev": {"about": "r", "rules": ["team/r"], "global": is_global}})
+                    is_misplaced = ((kit_rules if is_global else rules) / "team/r.md").exists()
+                    self.assertEqual("Rules not moved" in self.run_kits("sync").stdout, is_misplaced)
+                    self.assertEqual(f.read_text(), "mine")
+                    for folder in (rules, kit_rules, shared):
+                        folder.unlink() if folder.is_symlink() else shutil.rmtree(folder, True)
+
+    def test_rule_name_cannot_leave_the_folder(self):
+        f = self.rule("rules", "r", "mine")
+        for name in (str(f.with_suffix("")), "../rules/r"):
+            self.catalog({"rev": {"about": "r", "rules": [name], "skills": ["re-a"]}})
+            for command in (["sync"], ["add", "rev"], ["remove", "rev"], ["rules"]):
+                self.assertIn("cannot have these rule names", self.run_kits(*command, ok=False).stderr)
+            self.assertEqual((f.read_text(), self.settings(), self.local()), ("mine", {}, {}))
+
+    def test_sync_goes_on_when_a_rule_cannot_be_moved(self):
+        self.rule("rules", "r", "mine")
+        self.catalog({"rev": {"about": "r", "rules": ["r"]}})
+        self.opened(self.p)
+        (self.home / ".claude/rules").chmod(0o500)
+        self.addCleanup((self.home / ".claude/rules").chmod, 0o700)
+        self.assertIn(": r (Permission denied)\n", self.run_kits("sync").stdout)
+        self.assertFalse((self.kits / "rules/r.md").exists())
+
+    def test_sync_leaves_what_kits_cannot_load(self):
+        self.catalog({"rev": {"about": "r", "rules": ["latin", "folder", "fine"]}})
+        self.rule("rules", "fine", "text")
+        self.rule("rules", "latin", "").write_bytes("é".encode("latin-1"))
+        (self.home / ".claude/rules/folder.md").mkdir()
+        out = self.run_kits("sync").stdout
+        self.assertRegex(out, r"Rules turned off everywhere, .*: fine\n")
+        self.assertRegex(out, r"Rules not moved .*: folder \(Is a directory\), latin \(not UTF-8 text\)\n")
+        self.assertTrue((self.home / ".claude/rules/latin.md").exists())
+
+    def test_old_place_of_a_rule_is_written_as_claude_code_writes_it(self):
+        self.catalog({"rev": {"about": "r", "rules": ["r"]}})
+        self.rule("kits/rules", "r", "x")
+        (self.home / ".claude").rename(self.home / "dotclaude")
+        (self.home / ".claude").symlink_to("dotclaude")
+        self.run_kits("add", "rev")
+        self.assertEqual(self.rules()["files"][0]["replaces"], str(self.home / ".claude/rules/r.md"))
+
+    def test_one_unreadable_rule_does_not_stop_the_others(self):
+        self.catalog({"rev": {"about": "r", "rules": ["bad", "good"]}})
+        self.rule("kits/rules", "good", "text")
+        bad = self.rule("kits/rules", "bad", "text")
+        self.run_kits("add", "rev")
+        bad.write_bytes("é".encode("latin-1"))
+        rules = self.rules()
+        self.assertEqual((rules["unreadable"], [f["content"] for f in rules["files"]]), (["bad"], ["text"]))
+        self.assertIn("for these rules: bad. Nothing was changed.", self.run_kits("add", "rev", ok=False).stderr)
+
+    def test_only_the_frontmatter_is_left_out(self):
+        self.catalog({"rev": {"about": "r", "rules": ["r"]}})
+        self.rule("kits/rules", "r", "x")
+        self.run_kits("add", "rev")
+        for text, loaded in {"---\n---\na\n---\nb": "a\n---\nb", "\ufeff---  \npaths: x\n--- \na": "a", "---\npaths: x\n---": "",
+                             "a\n---\nb\n---\n": "a\n---\nb\n---\n", "---\nno end": "---\nno end"}.items():
+            self.rule("kits/rules", "r", text)
+            self.assertEqual(self.rules()["files"][0]["content"], loaded)
+
+    def test_rule_that_a_global_kit_also_has_is_not_reported_as_off(self):
+        self.catalog({"rev": {"about": "r", "rules": ["r"]}, "all": {"about": "a", "rules": ["r"], "global": True}})
+        self.rule("kits/rules", "r", "x")
+        self.run_kits("add", "rev")
+        self.assertNotIn("Rules", self.run_kits("remove", "rev").stdout)
+
+    def test_refused_add_does_not_keep_the_repo_kit(self):
+        self.catalog({"rev": {"about": "r", "rules": ["lost"]}})
+        self.team(self.TEAM)
+        self.assertIn("Nothing was changed", self.run_kits("add", "repo:site", "rev", ok=False).stderr)
+        self.assertFalse((self.kits / "repos.json").exists())
+
+    def test_rule_in_no_kit_is_listed_once_there_is_a_global_kit(self):
+        self.rule("rules", "loose", "x")
+        self.rule("rules", "team/kept", "x")
+        self.catalog({"all": {"about": "a", "global": True, "rules": ["team/kept"]}})
+        self.assertIn("in no kit, rules: loose\n", self.run_kits("sync").stdout)
+
+    def test_repo_cannot_bring_rules(self):
+        self.rule("kits/rules", "mine", "x")
+        self.catalog({"site": {"about": "s", "rules": ["mine"]}})
+        self.assertIn("Rules left out, because a repo has its own place for them: mine.", self.run_kits("share", "site").stdout)
+        self.assertNotIn("rules", (self.p / ".claude/kits.json").read_text())
+        self.team({"kits": {"site": {"about": "s", "rules": ["mine"]}}})
+        self.assertNotIn("Rules", self.run_kits("add", "repo:site").stdout)
+        self.assertEqual(self.rules(), {"unreadable": [], "files": []})
+        (self.p / ".claude/kits.local.json").write_text('{"on": ["site"], "owner": "guess"}')
+        self.assertEqual(self.rules(), {"unreadable": [], "files": []})
+        (self.p / ".claude/kits.local.json").write_text("[" * 100_000)
+        r = self.run_kits("rules", ok=False)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"{self.p}/.claude/kits.local.json cannot be read\n"))
+
     # --- sync updates the projects that have kits on
     def opened(self, *projects):
         db = self.home / ".claude.json"
@@ -818,6 +1001,15 @@ class Kits(unittest.TestCase):
         self.team(self.TEAM)
         out = self.run_kits("add", "repo:site").stdout
         self.assertIn("draw (yours: someone/else, repo: acme/skills), lint@tools (yours: someone/tools, repo: acme/tools)", out)
+        self.assertNotIn("plugin install", out)
+
+    def test_items_without_a_public_source_count_as_another_source(self):
+        self.install("draw", plugins=[])
+        self.sources({}, {"tools": {"source": "directory", "path": "/my/tools"}})
+        self.team(self.TEAM)
+        out = self.run_kits("add", "repo:site").stdout
+        self.assertIn("draw (yours: unknown source, repo: acme/skills), lint@tools (yours: /my/tools, repo: acme/tools)", out)
+        self.assertNotIn("marketplace add", out)
         self.assertNotIn("plugin install", out)
 
     def test_two_spellings_of_a_source_are_the_same(self):

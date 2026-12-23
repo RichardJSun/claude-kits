@@ -4,13 +4,13 @@
     "name": "RichardJSun"
   },
   "metadata": {
-    "description": "Per-project groups of skills, plugins and MCP servers for Claude Code"
+    "description": "Per-project groups of skills, plugins, MCP servers and rules for Claude Code"
   },
   "plugins": [
     {
       "name": "kits",
       "source": "./",
-      "description": "Turn groups of skills, plugins, MCP servers and claude.ai connectors on per project, and keep them off everywhere else"
+      "description": "Turn groups of skills, plugins, MCP servers, claude.ai connectors and rules on per project, and keep them off everywhere else"
     }
   ]
 }

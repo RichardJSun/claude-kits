@@ -1,13 +1,18 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, InstructionFile, Register } from 'claude-code'
 
 // The lines that kits.py prints when a change needs a reload. A reload also starts MCP servers that were added to the
 // project, but it does not stop the removed ones.
 const NEEDS_RELOAD = /^(Plugins|MCP servers \(.+\)): run \/reload-plugins/m
 const CONNECTORS_ON = /^Connectors \(.+\): on\./m
+const RULES_CHANGED = /^Rules (\(.+\): on\. If no note|turned off \(.+\): if no note)/m
 
 const RELOAD_NOTE =
   'The kits plugin runs /reload-plugins by itself when this reply ends. Do not ask the user to run it. ' +
   'Tell them that plugin changes and added MCP servers take effect from their next message.'
+
+const RULES_NOTE =
+  'The kits plugin applies this change to the rules from the next message of the user. ' +
+  'Do not ask the user to start a new session for it.'
 
 const PREFIX = 'claude.ai '
 
@@ -19,10 +24,15 @@ let held: Promise<Held> | undefined
 const hidden = new Set<string>()
 const shown = new Set<string>()
 
-async function readHeld($: EngineInterface): Promise<Held> {
-  const ran = await $.process.run([`${$.plugin.root}/kits`, 'held'])
+// Runs in the session's project, because the current folder changes when Claude uses `cd`.
+async function runKits($: EngineInterface, command: string): Promise<unknown> {
+  const ran = await $.process.run([`${$.plugin.root}/kits`, command], { cwd: await $.session.root() })
   if (ran.exitCode !== 0) throw new Error(ran.stderr)
-  return new Map(Object.entries(JSON.parse(ran.stdout) as Record<string, string | null>))
+  return JSON.parse(ran.stdout)
+}
+
+async function readHeld($: EngineInterface): Promise<Held> {
+  return new Map(Object.entries((await runKits($, 'held')) as Record<string, string | null>))
 }
 
 function getHeld($: EngineInterface): Promise<Held> {
@@ -32,6 +42,8 @@ function getHeld($: EngineInterface): Promise<Held> {
   })
   return held
 }
+
+type KitRules = { files: { path: string; replaces: string; content: string }[]; unreadable: string[] }
 
 async function connect($: EngineInterface, name: string): Promise<string> {
   const off = await getHeld($)
@@ -48,6 +60,7 @@ async function connect($: EngineInterface, name: string): Promise<string> {
 
 export const register: Register = on => {
   let isPending = false
+  let lastRules: string | undefined
 
   on('mcp.connect', async ($, e, next) => {
     if (!e.server.startsWith(PREFIX) || !(await getHeld($)).has(e.server)) return next(e)
@@ -61,6 +74,32 @@ export const register: Register = on => {
     if (![...(await getHeld($)).values()].includes(server)) return next(e)
     hidden.add(server)
     return { isOffered: false }
+  })
+
+  on('prompt.context', async ($, e, next) => {
+    const context = await next(e)
+    try {
+      const answer = await runKits($, 'rules')
+      lastRules = JSON.stringify(answer)
+      const { files: found, unreadable } = answer as KitRules
+      if (unreadable.length > 0) $.ui.toast(`kits found no readable text file for these rules: ${unreadable.join(', ')}`)
+      if (found.length === 0) return context
+      if (!context.instructionFiles) throw new Error('another plugin rewrote the text of the instruction files')
+      const files = context.instructionFiles.filter(file => !found.some(rule => rule.replaces === file.path))
+      // Claude Code refuses the whole answer if a path is in it twice, for example because a CLAUDE.md imports the rule.
+      const paths = new Set(files.map(file => file.path))
+      const rules: InstructionFile[] = []
+      for (const { path, content } of found) {
+        if (!paths.has(path)) rules.push({ path, content, kind: 'user' })
+        paths.add(path)
+      }
+      // Claude Code puts the user's own rules before the project's, so that Claude reads the project's last.
+      const end = files.findLastIndex(file => file.kind === 'managed' || file.kind === 'user') + 1
+      return { ...context, instructionFiles: [...files.slice(0, end), ...rules, ...files.slice(end)] }
+    } catch (error) {
+      $.ui.toast(`kits could not load the rules of this project's kits: ${error}`)
+      return context
+    }
   })
 
   on('session.start', async ($, e, next) => {
@@ -95,6 +134,11 @@ export const register: Register = on => {
     if (NEEDS_RELOAD.test(ran.text ?? '')) {
       isPending = true
       context.push(RELOAD_NOTE)
+    }
+    // Without a difference, the change was for another project, and what `kits` printed says to start a new session.
+    if (RULES_CHANGED.test(ran.text ?? '') && JSON.stringify(await runKits($, 'rules')) !== lastRules) {
+      $.ui.invalidate('prompt.context')
+      context.push(RULES_NOTE)
     }
     if (CONNECTORS_ON.test(ran.text ?? '')) {
       const stillOff = await readHeld($)

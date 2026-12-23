@@ -1,8 +1,8 @@
 # claude-kits
 
-Keep specialist Claude Code skills, plugins, MCP servers and claude.ai connectors installed but switched off, and turn groups of them on per project.
+Keep specialist Claude Code skills, plugins, MCP servers, claude.ai connectors and rules installed but switched off, and turn groups of them on per project.
 
-Claude Code loads every enabled skill, plugin and MCP server in every project. It also loads the connectors from your claude.ai account, such as Gmail. The [skill list has a budget](https://code.claude.com/docs/en/skills) of 1% of the context window. When the list is over budget, Claude Code drops the descriptions of the skills you use least, and Claude is then less likely to pick them. A Swift project does not need your React skills in that list. MCP servers and connectors add their tool names and instructions to every session. In one setup, 37 connectors took about 19,000 tokens.
+Claude Code loads every enabled skill, plugin and MCP server in every project. It also loads the connectors from your claude.ai account, such as Gmail. The [skill list has a budget](https://code.claude.com/docs/en/skills) of 1% of the context window. When the list is over budget, Claude Code drops the descriptions of the skills you use least, and Claude is then less likely to pick them. A Swift project does not need your React skills in that list. MCP servers and connectors add their tool names and instructions to every session. In one setup, 37 connectors took about 19,000 tokens. Your own rules, the files in `~/.claude/rules`, load in full in every session, unless you limit them to certain files.
 
 A kit is a named group, such as `web` or `ios`. When you start Claude in a project whose files match a kit, Claude offers to turn it on. If you say yes, the kit applies to that project only. You can also make a [global kit](#global-kits), which is on in every project, or [share kits in a repo](#share-kits-in-a-repo) with the people who work in it.
 
@@ -10,7 +10,7 @@ When no kit matches a project that uses a specialist stack, such as a game engin
 
 ## Install
 
-You need macOS or Linux, git 2.31 or later, and [uv](https://docs.astral.sh/uv/), which runs the `kits` command.
+You need macOS or Linux, a current version of Claude Code (this plugin was tested with 2.1.354), git 2.31 or later, and [uv](https://docs.astral.sh/uv/), which runs the `kits` command.
 
 ```
 /plugin marketplace add RichardJSun/claude-kits
@@ -22,11 +22,11 @@ The plugin has four parts:
 - The `kits` command turns kits on and off.
 - The `project-kits` skill teaches Claude to use the command.
 - A hook checks at the start of each session whether the project's files match a kit, so that Claude can offer it.
-- A [mod](https://code.claude.com/docs/en/plugins/mods/overview), which is a plugin part that changes how Claude Code itself works, reloads plugins after Claude turns a kit on or off. It also runs `kits` when a session starts, to find out which connectors to keep off.
+- A [mod](https://code.claude.com/docs/en/plugins/mods/overview), which is a plugin part that changes how Claude Code itself works, reloads plugins after Claude turns a kit on or off. It also runs `kits` when a session starts, to find out which connectors to keep off and which [rules](#rules) to load.
 
 Start a new session and ask Claude: "Load the project-kits skill and sort my setup into kits."
 
-Claude lists what you have installed and proposes which items stay on everywhere and which go into kits. When you agree, it backs up your settings and MCP server definitions to `~/.claude/kits/backup/`, writes your kits to `~/.claude/kits/kits.json`, and switches everything in them off, except in global kits. Start a new session afterwards. From then on, Claude offers the kits that match each project you open.
+Claude lists what you have installed and proposes which items stay on everywhere and which go into kits. When you agree, it backs up your settings, MCP server definitions and rules to `~/.claude/kits/backup/`, writes your kits to `~/.claude/kits/kits.json`, and switches everything in them off, except in global kits. Start a new session afterwards. From then on, Claude offers the kits that match each project you open.
 
 ## Use
 
@@ -39,17 +39,23 @@ Tell Claude what you want, for example "turn on the web kit", and it runs these 
 | `kits add web` | Turns a kit on for this project |
 | `kits remove web` | Turns it off and restores the settings that this project had before |
 | `kits dismiss web` | Stops the offer for this project; without a kit name, stops every offer in this project |
-| `kits sync` | Applies your changes to `~/.claude/kits/kits.json`. It switches what is in a kit off, except in projects that have the kit on, and switches what is in a [global kit](#global-kits) on. It does the same for repo kits. |
+| `kits sync` | Applies your changes to `~/.claude/kits/kits.json`. It switches what is in a kit off, except in projects that have the kit on, and switches what is in a [global kit](#global-kits) on. It also switches off what is in a repo kit, except the items that were on everywhere before you turned that kit on. |
 | `kits share web` | Offers your kit to everyone who works in this repo, as a repo kit |
 | `kits add repo:web` | Turns on a repo kit for this project |
 
 The plugin does not add `kits` to your shell. To type the commands yourself, clone this repo and link the file into a folder on your `PATH`, for example with `ln -s "$PWD/kits" ~/.local/bin/kits`. Otherwise, ask Claude to run them.
 
-When a change takes effect:
+When a change takes effect in an open session:
 
-- **Claude turns a kit on:** its skills and connectors are ready at once. Its plugins and MCP servers are ready when Claude's reply ends, because the mod then runs `/reload-plugins`. In a long conversation, Claude Code can ask you to confirm by typing `/reload-plugins --force`.
-- **You run `kits` yourself, or your organization blocks mods:** run `/reload-plugins` for plugins and MCP servers, and start a new session for connectors.
-- **You turn a kit off:** its skills go at once, and its plugins go at the next `/reload-plugins`, which the mod runs if Claude turned the kit off. Its MCP servers and connectors stay until you start a new session.
+| Part of the kit | Claude runs `kits` | You run `kits` yourself |
+| --- | --- | --- |
+| Skills | At once | At once |
+| Plugins | When Claude's reply ends | After `/reload-plugins` |
+| MCP servers | On: when Claude's reply ends. Off: in a new session. | On: after `/reload-plugins`. Off: in a new session. |
+| Connectors | On: at once. Off: in a new session. | In a new session |
+| Rules | From your next message | In a new session |
+
+When Claude runs `kits`, the mod runs `/reload-plugins` for you. In a long conversation, Claude Code can ask you to confirm by typing `/reload-plugins --force`. If your organization blocks mods, the last column applies, all connectors are always on, and the rules in kits do not load.
 
 To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
 
@@ -87,15 +93,16 @@ Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. In t
 | --- | --- |
 | `about` | When to choose this kit. The only required field. |
 | `needs` | Other kits to turn on with this one. They turn off again when nothing needs them. |
-| `detect` | File names that show the kit fits. One match is enough. `pattern~regex` also checks the file's text. Without `detect`, Claude does not offer the kit at the start of a session, but you can still turn it on. |
+| `detect` | File names that show the kit fits, with `*` for any text. One match is enough. `pattern~regex` also checks the file's text. Without `detect`, Claude does not offer the kit at the start of a session, but you can still turn it on. |
 | `skills` | Folder names in `~/.claude/skills` |
 | `plugins` | Names as `claude plugin list` shows them. Some plugins can come from your claude.ai account. For one of those, list both `<name>@synced` (terminal) and `<name>@inline` (desktop app). |
 | `global` | `true` keeps the kit on in every project, as [Global kits](#global-kits) explains |
 | `mcp` | Names of MCP servers and claude.ai connectors, as `/mcp` shows them, such as `blender` or `claude.ai Gmail` |
+| `rules` | Names of rule files, without `.md`, as [Rules](#rules) explains |
 
-Run `kits sync` after a change. It also updates the projects that have the kit on. It finds them in the list of projects that Claude Code keeps, so if you moved a project, open it in Claude Code first. If you changed or deleted something that a kit added to a project, `sync` leaves it that way. To get it back, run `kits add` with the kit's name there.
+Run `kits sync` after a change. It also updates the projects that have the kit on. It finds them in the list of projects that Claude Code keeps, so if you moved a project, open it in Claude Code first. If you changed or deleted something that a kit added to a project, `sync` leaves it that way. To get it back, run `kits add` with the kit's name in that project.
 
-To turn an item back on everywhere, move it to a global kit and run `kits sync`. If you only take a skill, plugin or MCP server out of `kits.json`, it stays off, because `sync` changes only what is in a kit. A connector is different. It is on everywhere when no kit lists it.
+To turn an item back on everywhere, move it to a global kit and run `kits sync`. If you only take a skill, plugin, MCP server or rule out of `kits.json`, it stays off, because `sync` changes only what is in a kit. A connector is different. It is on everywhere when no kit lists it.
 
 When you put an MCP server in a kit that is not global, `kits sync` moves its definition out of your user settings (`~/.claude.json`) and into `~/.claude/kits/mcp.json`. Turning the kit on adds the server to that project, and turning it off removes it, even if you edited it there. If `mcp.json` already has a different definition for that name, `sync` leaves the server where it is and tells you. Delete the definition that you do not want, and run `kits sync` again. If you change a definition in `mcp.json` later, `kits sync` updates the projects that have the kit on.
 
@@ -123,7 +130,8 @@ You can have more than one global kit. The kits that a global kit needs are on e
 
 - `kits add`, `kits remove` and `kits dismiss` refuse them, and `detect` has no effect on them. To switch one off, take out `"global": true` and run `kits sync`.
 - An MCP server in a global kit stays in your user settings. If its definition is only in `mcp.json`, `sync` adds it to your user settings.
-- Once you have a global kit, `sync` also lists the skills, plugins and MCP servers that are on everywhere but in no kit. It does not list connectors.
+- The file of a rule in a global kit belongs in `~/.claude/rules`. If it is in `~/.claude/kits/rules`, `sync` moves it.
+- Once you have a global kit, `sync` also lists the skills, plugins, MCP servers and rules that are on everywhere but in no kit. It does not list connectors.
 
 ## Share kits in a repo
 
@@ -137,6 +145,7 @@ Run `kits share web` in the project, and commit the file that it writes, `.claud
 
 - Skills and plugins that `kits` finds no source for, such as a skill that you wrote. Other people could not install them. Commit such a skill to `.claude/skills` in the repo.
 - MCP servers, because a definition can contain API keys. Put them in the repo's [`.mcp.json`](https://code.claude.com/docs/en/mcp), and write API keys as `${NAME}`, so that each person sets their own.
+- Rules, because a repo has its own place for them. To share one, copy its file to `.claude/rules` in the repo. It then loads for everyone who works there, with or without this plugin.
 - `detect` and `global`, because a repo kit is only for this repo.
 
 The name of a repo kit can have one to three words of letters and digits, with hyphens between them, and up to 30 characters. If the name of your kit does not fit, `share` changes nothing and tells you.
@@ -145,7 +154,7 @@ The name of a repo kit can have one to three words of letters and digits, with h
 
 When you start Claude in the repo and something in a repo kit is off or not installed, Claude offers the kit. Before you say yes, ask Claude what is in it, or read `.claude/kits.json`. A skill can contain scripts, and a plugin can run commands on your computer.
 
-- **Yes:** Claude runs `kits add repo:web`. This turns the kit on in this project only, and prints the commands that install what is missing. Claude runs those too, and then `kits sync`, which keeps the new items off in your other projects. Items that you already had on everywhere stay on.
+- **Yes:** Claude runs `kits add repo:web`. This turns the kit on in this project only, and prints the commands that install what is missing. Claude runs those too, and then `kits sync`, which keeps the new items off in your other projects. Items that you already had on everywhere stay on. If you already have a skill or plugin with the same name from another source, `kits add` tells you, and the project uses the one that you have.
 - **No:** Claude runs `kits dismiss repo:web`, and does not offer the kit in this project again.
 
 To turn the kit off later, run `kits remove repo:web`. What you installed for it stays installed, but is off in this project too.
@@ -188,6 +197,28 @@ In the terminal, Claude Code does not connect to a connector that is off. The Cl
 The app saves the list of your connectors when you open a session, and `kits sync` reads that list. If a connector in one of your kits stays on in the app, open a new session there, run `kits sync`, and open another new session.
 
 A connector that is in no kit stays on everywhere, and so does each new one that you add on claude.ai.
+
+## Rules
+
+A [rule](https://code.claude.com/docs/en/memory#organize-rules-with-claude/rules/) is a Markdown file with instructions for Claude. Claude Code loads each file in `~/.claude/rules` in every project. To load one only where a kit is on, add its file name, without `.md`, to the kit:
+
+```json
+"reversing": {
+  "about": "Reverse engineering",
+  "detect": ["*.i64"],
+  "rules": ["check-findings"]
+}
+```
+
+Then run `kits sync`, and `kits add reversing` in the projects that need it. `sync` moves `~/.claude/rules/check-findings.md` to `~/.claude/kits/rules/check-findings.md`, where Claude Code does not load it by itself. You can also write a new rule in `~/.claude/kits/rules`. In a project where the kit is on, the plugin's mod gives the rule to Claude together with your other rules. Subagents get it too, except the ones that Claude Code starts without your instruction files, such as Explore and Plan. An edit to the file reaches every project in new sessions. To check that a rule loads, ask Claude which rule files it has.
+
+- For a rule in a subfolder, include the folder in the name, such as `writing/reports`.
+- Two things do not work in a rule in `~/.claude/kits/rules`: the `paths` field, which limits a rule to certain files, and importing another file with `@`. If a rule needs one of these, keep it in `~/.claude/rules`, or put it in the project's `.claude/rules`.
+- `sync` does not move a rule if the file or its subfolder is a symbolic link, if the file is not UTF-8 text, or if `~/.claude/rules` and `~/.claude/kits/rules` have different files with that name. It tells you why. Fix that, or delete the file that you do not want, and run `kits sync` again. Until then, a rule in `~/.claude/rules` stays on everywhere.
+- If your whole `~/.claude/rules` folder is a link, for example to a dotfiles repo, `sync` moves the rule out of the folder that it leads to.
+- A rule in a [global kit](#global-kits) stays in `~/.claude/rules`, and works like any other rule there.
+
+Use a rule for something that Claude must always know in that kind of project. If Claude needs it only for some tasks, write a skill, because Claude reads a skill only when a task needs it.
 
 ## Reference files
 
@@ -275,7 +306,7 @@ A plugin's skills turn on and off together. If you need only a few of them, wrap
 
 ## Files it changes
 
-`sync` edits `~/.claude/settings.json`. It sets plugins to `false` in `enabledPlugins` and skills to `user-invocable-only` in `skillOverrides`, so you can still type `/name` for a skill that is off. For a global kit, it sets plugins to `true` and removes that skill setting. It adds MCP servers to `~/.claude.json`, or removes them, through `claude mcp`, and it saves the definitions that it removes in `~/.claude/kits/mcp.json`. If your kits have connectors, it writes `~/.claude/kits/connectors.json`, which tells the mod which tools to hide in the desktop app. When a kit has changed, it also changes the files below in the projects that have the kit on.
+`sync` edits `~/.claude/settings.json`. It sets plugins to `false` in `enabledPlugins` and skills to `user-invocable-only` in `skillOverrides`, so you can still type `/name` for a skill that is off. For a global kit, it sets plugins to `true` and removes that skill setting. It adds MCP servers to `~/.claude.json`, or removes them, through `claude mcp`, and it saves the definitions that it removes in `~/.claude/kits/mcp.json`. If your kits have connectors, it writes `~/.claude/kits/connectors.json`, which tells the mod which tools to hide in the desktop app. It moves the rules in your kits between `~/.claude/rules` and `~/.claude/kits/rules`. When a kit has changed, it also changes the files below in the projects that have the kit on.
 
 `add`, `remove` and `dismiss` change one project:
 
@@ -294,16 +325,17 @@ A plugin's skills turn on and off together. If you need only a few of them, wrap
 
 - The search for files that match a kit goes three folders deep and covers no more than 5,000 files and folders. It includes submodules, so Claude can offer a kit in the parent repo that fits only a submodule. Outside a git repo it covers only the top folder.
 - `claude -p` and Agent SDK sessions use the kits that are on, but Claude does not offer kits there, because nobody is there to answer. If a scheduled job needs a skill, plugin or connector that is in a kit, turn the kit on in the folder where the job runs. In your home folder, only global kits are on.
-- Skills, plugins and MCP servers that you install later are on everywhere until you add them to a kit that is not global and run `kits sync`.
-- The mod keeps connectors off. If your organization blocks mods, all connectors are on. The same happens if `kits` fails when a session starts, for example because uv is missing, and Claude Code then shows a message.
+- Skills, plugins, MCP servers and rules that you add later are on everywhere until you add them to a kit that is not global and run `kits sync`.
+- The mod keeps connectors off and loads the rules in kits. If your organization blocks mods, all connectors are on and the rules in kits do not load. The same happens if `kits` fails when a session starts, for example because uv is missing, and Claude Code then shows a message.
 - In the desktop app, keeping connectors off works on macOS only.
 
 ## Uninstall
 
 1. Turn your skills and plugins on again. In `~/.claude/settings.json`, delete the `skillOverrides` entries for the skills in `~/.claude/kits/kits.json` and `~/.claude/kits/repos.json`, and set the `enabledPlugins` entries for their plugins to `true`. Keep the `enabledPlugins` entries, because an installed plugin without one is off. If something was off before you used kits, leave it off. If Claude did the setup, `~/.claude/kits/backup/settings.json` has the old values.
 2. Add your MCP servers again. `kits sync` moved the ones in your kits out of `~/.claude.json`. For each server in `~/.claude/kits/mcp.json` that is not in a global kit, run `claude mcp add-json <name> '<definition>' --scope user`.
-3. Ask Claude to turn the kits off in your projects, or do it yourself. `find ~ -path '*/.claude/kits.local.json' 2>/dev/null` lists the projects. In each one, run `kits list`, then `kits remove` with the names of the kits marked `*`. If `.claude/kits.local.json` is still there, it holds only your dismissed offers, so delete it.
-4. Run `/plugin uninstall kits@claude-kits`. Delete `~/.claude/kits`, and the link to `kits` if you made one. Your connectors are on again in new sessions.
+3. Move the files in `~/.claude/kits/rules` back to `~/.claude/rules`.
+4. Ask Claude to turn the kits off in your projects, or do it yourself. `find ~ -path '*/.claude/kits.local.json' 2>/dev/null` lists the projects. In each one, run `kits list`, then `kits remove` with the names of the kits marked `*`. If `.claude/kits.local.json` is still there, it holds only your dismissed offers, so delete it.
+5. Run `/plugin uninstall kits@claude-kits`. Check that steps 1 to 3 are done, because `~/.claude/kits` holds your backup, your MCP server definitions and your rules. Then delete that folder, and the link to `kits` if you made one. Your connectors are on again in new sessions.
 
 ## Tests
 
