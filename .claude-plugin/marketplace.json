@@ -1,0 +1,16 @@
+{
+  "name": "claude-kits",
+  "owner": {
+    "name": "RichardJSun"
+  },
+  "metadata": {
+    "description": "Per-project groups of skills, plugins and MCP servers for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "kits",
+      "source": "./",
+      "description": "Turn groups of skills, plugins and MCP servers on per project, and keep them off everywhere else"
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "ui": {
+    "about": "Visual and interaction design on any platform",
+    "detect": [
+      "*.storyboard",
+      "*.xib",
+      "*.swift~import (SwiftUI|UIKit|AppKit)"
+    ],
+    "plugins": [
+      "frontend-design@claude-plugins-official"
+    ]
+  },
+  "web": {
+    "about": "Web code: React/Next.js practices, Chrome DevTools",
+    "needs": [
+      "ui"
+    ],
+    "detect": [
+      "next.config.*",
+      "vite.config.*",
+      "svelte.config.*",
+      "astro.config.*",
+      "nuxt.config.*",
+      "angular.json",
+      "index.html",
+      "*.tsx",
+      "*.jsx",
+      "*.vue",
+      "*.svelte",
+      "package.json~\"(react|vue|svelte|solid-js|next|astro)\""
+    ],
+    "skills": [
+      "vercel-react-best-practices",
+      "vercel-composition-patterns"
+    ],
+    "plugins": [
+      "chrome-devtools-mcp@claude-plugins-official"
+    ]
+  },
+  "react-native": {
+    "about": "React Native and Expo",
+    "needs": [
+      "ui"
+    ],
+    "detect": [
+      "package.json~\"(react-native|expo)\""
+    ],
+    "skills": [
+      "vercel-react-native-skills"
+    ]
+  },
+  "ios": {
+    "about": "Swift, SwiftUI, Xcode; add ui for design work",
+    "detect": [
+      "*.xcodeproj",
+      "*.xcworkspace",
+      "Package.swift"
+    ],
+    "skills": [
+      "swiftui-expert-skill"
+    ]
+  },
+  "figma": {
+    "about": "Read, write and implement Figma files",
+    "detect": [
+      "*.figma.ts",
+      "*.figma.tsx",
+      "figma.config.json"
+    ],
+    "plugins": [
+      "figma@claude-plugins-official"
+    ]
+  },
+  "microsoft": {
+    "about": ".NET, Azure and other Microsoft docs",
+    "detect": [
+      "*.sln",
+      "*.slnx",
+      "*.csproj",
+      "*.bicep"
+    ],
+    "plugins": [
+      "microsoft-docs@claude-plugins-official"
+    ]
+  },
+  "blender": {
+    "about": "Blender scenes",
+    "detect": [
+      "*.blend"
+    ],
+    "mcp": [
+      "blender"
+    ]
+  },
+  "security": {
+    "about": "Vulnerability scans, audits and patches; no marker files, choose it by task",
+    "plugins": [
+      "claude-security@claude-plugins-official"
+    ]
+  }
+}

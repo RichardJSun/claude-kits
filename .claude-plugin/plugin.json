@@ -1,0 +1,10 @@
+{
+  "name": "kits",
+  "version": "0.1.0",
+  "description": "Turn groups of skills, plugins and MCP servers on per project, and keep them off everywhere else",
+  "author": {
+    "name": "RichardJSun"
+  },
+  "repository": "https://github.com/RichardJSun/claude-kits",
+  "license": "BSD-3-Clause"
+}

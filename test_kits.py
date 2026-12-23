@@ -1,0 +1,366 @@
+#!/usr/bin/env -S uv run --no-cache --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
+"""Behaviour tests for kits.py. Each test uses a fake HOME and a fake `claude` CLI."""
+import json, os, shutil, subprocess, sys, tempfile, unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+SRC = Path(__file__).resolve().with_name("kits.py")
+CATALOG = {
+    "ios": {"about": "a", "detect": ["Package.swift"], "skills": ["swift-a", "shared"], "plugins": ["glass@m"]},
+    "web": {"about": "b", "detect": ["vite.config.*"], "skills": ["react-a", "shared"]},
+    "rev": {"about": "c", "detect": ["*.i64"], "skills": ["re-a"], "mcp": ["ida"]},
+}
+# Mimics the real CLI: local-scope servers per directory, error on duplicate add and on missing remove.
+FAKE_CLAUDE = r'''#!/usr/bin/env python3
+import json, os, sys, fcntl
+from pathlib import Path
+db = Path(os.environ["HOME"]) / ".claude.json"
+a = sys.argv[1:]
+if (Path(os.environ["HOME"]) / "mcp-broken").exists(): sys.exit("boom")
+with open(str(db) + ".lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    d = json.loads(db.read_text()) if db.exists() else {}
+    s = d.setdefault("projects", {}).setdefault(os.getcwd(), {}).setdefault("mcpServers", {})
+    if a[:2] == ["mcp", "add-json"]:
+        if a[2] in s: sys.exit(f"MCP server {a[2]} already exists in local config")
+        s[a[2]] = json.loads(a[3])
+    elif a[:2] == ["mcp", "remove"]:
+        if a[2] not in s: sys.exit(f"No MCP server found with name: {a[2]}")
+        del s[a[2]]
+    elif a[:2] == ["mcp", "get"]:
+        sys.exit(0 if a[2] in s else 1)
+    db.write_text(json.dumps(d))
+'''
+
+
+for name in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR"):  # may be set when the tests run inside Claude Code
+    os.environ.pop(name, None)
+
+
+class Kits(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.kits = self.home / ".claude/kits"
+        self.kits.mkdir(parents=True)
+        self.catalog(CATALOG)
+        (self.kits / "mcp.json").write_text('{"ida": {"command": "ida"}}')
+        (self.home / ".claude/settings.json").write_text("{}")
+        (self.home / "bin").mkdir()
+        fake = self.home / "bin/claude"
+        fake.write_text(FAKE_CLAUDE)
+        fake.chmod(0o755)
+        self.p = self.repo("proj one")
+
+    def catalog(self, c):
+        (self.kits / "kits.json").write_text(json.dumps(c))
+
+    def repo(self, name):
+        p = self.home / name
+        p.mkdir()
+        self.git(p, "init", "-q")
+        return p
+
+    def git(self, p, *a):
+        subprocess.run(["git", "-C", str(p), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *a],
+                       check=True, capture_output=True)
+
+    def run_kits(self, *a, cwd=None, ok=True):
+        env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.home}/bin:{os.environ['PATH']}"}
+        r = subprocess.run([sys.executable, str(SRC), *a], cwd=cwd or self.p, env=env, capture_output=True, text=True)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def local(self, p=None):
+        f = (p or self.p) / ".claude/settings.local.json"
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    def write_local(self, data, p=None):
+        f = (p or self.p) / ".claude/settings.local.json"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(json.dumps(data))
+
+    def servers(self, p=None):
+        db = self.home / ".claude.json"
+        return set(json.loads(db.read_text())["projects"].get(str(p or self.p), {}).get("mcpServers", {})) if db.exists() else set()
+
+    # --- normal use
+    def test_add_then_remove_leaves_nothing_behind(self):
+        self.run_kits("add", "ios", "rev")
+        self.assertEqual(self.local()["skillOverrides"], {"swift-a": "on", "shared": "on", "re-a": "on"})
+        self.assertEqual(self.local()["enabledPlugins"], {"glass@m": True})
+        self.assertEqual(self.servers(), {"ida"})
+        self.run_kits("remove", "ios", "rev")
+        self.assertEqual(self.local(), {})
+        self.assertEqual(self.servers(), set())
+
+    def test_shared_skill_survives_removing_one_kit(self):
+        self.run_kits("add", "ios", "web")
+        self.run_kits("remove", "web")
+        self.assertEqual(self.local()["skillOverrides"], {"swift-a": "on", "shared": "on"})
+
+    def test_add_twice_is_harmless(self):
+        self.run_kits("add", "rev"); self.run_kits("add", "rev")
+        self.assertEqual(self.servers(), {"ida"})
+
+    def test_other_settings_are_kept(self):
+        self.write_local({"permissions": {"allow": ["Bash(ls)"]}, "skillOverrides": {"mine": "off"}})
+        self.run_kits("add", "ios"); self.run_kits("remove", "ios")
+        self.assertEqual(self.local(), {"permissions": {"allow": ["Bash(ls)"]}, "skillOverrides": {"mine": "off"}})
+
+    def test_settings_file_stays_out_of_git(self):
+        self.run_kits("add", "ios")
+        out = subprocess.run(["git", "-C", str(self.p), "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertEqual(out, "")
+
+    # --- kits that need other kits
+    def needs_catalog(self):
+        self.catalog({**CATALOG, "ui": {"about": "u", "detect": ["*.tsx"], "skills": ["design"]},
+                      "web": {**CATALOG["web"], "needs": ["ui"]}, "motion": {"about": "m", "skills": ["move"], "needs": ["web"]}})
+
+    def test_needed_kits_come_along_and_leave_together(self):
+        self.needs_catalog()
+        self.run_kits("add", "motion")
+        self.assertEqual(set(self.local()["skillOverrides"]), {"move", "react-a", "shared", "design"})
+        self.run_kits("remove", "motion")
+        self.assertEqual(self.local(), {})
+
+    def test_needed_kit_stays_until_nothing_needs_it(self):
+        self.needs_catalog()
+        self.run_kits("add", "web")
+        self.assertIn("another kit needs it: ui", self.run_kits("remove", "ui").stdout)
+        self.assertIn("design", self.local()["skillOverrides"])
+        self.run_kits("add", "ui"); self.run_kits("remove", "web")
+        self.assertEqual(self.local(), {"skillOverrides": {"design": "on"}}, "ui was also added by name, so it stays")
+
+    def test_hook_offers_only_the_kit_that_brings_the_other(self):
+        self.needs_catalog()
+        (self.p / "vite.config.ts").touch(); (self.p / "a.tsx").touch()
+        out = self.run_kits("hook").stdout
+        self.assertIn("web (found", out); self.assertNotIn("ui (found", out)
+        self.run_kits("add", "web")
+        self.assertEqual(self.run_kits("hook").stdout, "")
+
+    def test_kits_that_need_each_other_do_not_hang(self):
+        self.catalog({"a": {"about": "", "skills": ["x"], "needs": ["b"]}, "b": {"about": "", "skills": ["y"], "needs": ["a"]}})
+        self.run_kits("add", "a"); self.run_kits("remove", "a")
+        self.assertEqual(self.local(), {})
+
+    # --- the user's own values
+    def test_users_own_value_survives_add_and_remove(self):
+        self.write_local({"skillOverrides": {"swift-a": "name-only"}, "enabledPlugins": {"glass@m": True}})
+        self.run_kits("add", "ios"); self.run_kits("remove", "ios")
+        self.assertEqual(self.local(), {"skillOverrides": {"swift-a": "name-only"}, "enabledPlugins": {"glass@m": True}})
+
+    # --- crashes and drift
+    def test_retry_after_mcp_failure(self):
+        (self.home / "mcp-broken").touch()
+        self.assertNotEqual(self.run_kits("add", "rev", ok=False).returncode, 0)
+        (self.home / "mcp-broken").unlink()
+        self.run_kits("add", "rev")
+        self.assertEqual(self.servers(), {"ida"})
+        self.assertEqual(self.local()["skillOverrides"], {"re-a": "on"})
+
+    def test_add_when_server_already_exists(self):
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(self.p): {"mcpServers": {"ida": {}}}}}))
+        self.run_kits("add", "rev")
+        self.assertEqual(self.local()["skillOverrides"], {"re-a": "on"})
+        self.run_kits("remove", "rev")
+        self.assertEqual(self.servers(), {"ida"}, "a server the kit did not add must stay")
+
+    def test_remove_when_server_already_gone(self):
+        self.run_kits("add", "rev")
+        (self.home / ".claude.json").unlink()
+        self.run_kits("remove", "rev")
+        self.assertEqual(self.local(), {})
+
+    def test_remove_after_project_was_moved(self):
+        self.run_kits("add", "ios")
+        new = self.home / "renamed"
+        self.p.rename(new)
+        self.run_kits("remove", "ios", cwd=new)
+        self.assertEqual(self.local(new), {})
+
+    def test_moved_project_is_not_suggested_again(self):
+        (self.p / "Package.swift").touch()
+        self.run_kits("add", "ios")
+        new = self.home / "renamed"
+        self.p.rename(new)
+        self.assertEqual(self.run_kits("hook", cwd=new).stdout, "")
+
+    def test_catalog_change_reaches_project_on_readd(self):
+        self.run_kits("add", "ios")
+        c = json.loads(json.dumps(CATALOG))
+        c["ios"] = {"about": "a", "skills": ["swift-b"], "mcp": ["ida"]}
+        self.catalog(c)
+        self.run_kits("add", "ios")
+        self.assertEqual(self.local(), {"skillOverrides": {"swift-b": "on"}})
+        self.assertEqual(self.servers(), {"ida"})
+
+    def test_kit_deleted_from_catalog_does_not_break_others(self):
+        self.run_kits("add", "ios", "web")
+        self.catalog({k: v for k, v in CATALOG.items() if k != "ios"})
+        self.run_kits("remove", "web")
+        self.assertNotIn("react-a", self.local().get("skillOverrides", {}))
+
+    def test_parallel_adds_in_different_projects(self):
+        ps = [self.repo(f"r{i}") for i in range(12)]
+        for p in ps:
+            (p / "Package.swift").touch()
+        with ThreadPoolExecutor(12) as ex:
+            list(ex.map(lambda p: self.run_kits("add", "ios", cwd=p), ps))
+        for p in ps:
+            self.assertEqual(self.run_kits("hook", cwd=p).stdout, "", p.name)
+            self.run_kits("remove", "ios", cwd=p)
+            self.assertEqual(self.local(p), {}, p.name)
+
+    def test_undo_after_mcp_failure(self):
+        self.write_local({"skillOverrides": {"re-a": "off"}})
+        (self.home / "mcp-broken").touch()
+        self.run_kits("add", "rev", ok=False)
+        (self.home / "mcp-broken").unlink()
+        self.run_kits("remove", "rev")
+        self.assertEqual(self.local(), {"skillOverrides": {"re-a": "off"}})
+        self.assertEqual(self.servers(), set())
+
+    def test_missing_server_definition_changes_nothing(self):
+        (self.kits / "mcp.json").write_text("{}")
+        self.assertIn("Nothing was changed", self.run_kits("add", "rev", ok=False).stderr)
+        self.assertEqual(self.local(), {})
+        self.assertFalse((self.p / ".claude/kits.local.json").exists())
+
+    def test_kit_deleted_from_catalog_can_be_removed(self):
+        self.run_kits("add", "ios", "rev")
+        self.catalog({"web": CATALOG["web"]})
+        self.run_kits("remove", "ios", "rev")
+        self.assertEqual(self.local(), {})
+        self.assertEqual(self.servers(), set())
+
+    def test_change_made_by_user_after_add_is_kept(self):
+        self.run_kits("add", "ios")
+        self.write_local({"skillOverrides": {"swift-a": "off", "shared": "on"}})
+        self.run_kits("add", "web")
+        self.assertEqual(self.local()["skillOverrides"]["swift-a"], "off")
+        self.run_kits("remove", "ios", "web")
+        self.assertEqual(self.local(), {"skillOverrides": {"swift-a": "off"}})
+
+    def test_parallel_adds_in_one_project(self):
+        with ThreadPoolExecutor(3) as ex:
+            list(ex.map(lambda k: self.run_kits("add", k), CATALOG))
+        self.assertEqual(set(self.local()["skillOverrides"]), {"swift-a", "shared", "react-a", "re-a"})
+        self.run_kits("remove", *CATALOG)
+        self.assertEqual(self.local(), {})
+
+    def test_invalid_settings_file_is_not_overwritten(self):
+        f = self.p / ".claude/settings.local.json"; f.parent.mkdir(); f.write_text("{oops")
+        self.assertNotEqual(self.run_kits("add", "ios", ok=False).returncode, 0)
+        self.assertEqual(f.read_text(), "{oops")
+
+    def test_tracked_settings_file_warns_and_adds_no_exclude_lines(self):
+        self.write_local({"model": "x"})
+        self.git(self.p, "add", "-Af"); self.git(self.p, "commit", "-qm", "x")
+        for _ in range(3):
+            self.assertIn("tracked by git", self.run_kits("add", "ios").stdout)
+        self.assertNotIn("settings.local", (self.p / ".git/info/exclude").read_text())
+
+    # --- suggestions
+    def test_project_without_a_kit_gets_the_new_kit_note_once_it_has_commits(self):
+        self.assertEqual(self.run_kits("hook").stdout, "")
+        (self.p / "project.godot").touch()
+        self.git(self.p, "add", "-A"); self.git(self.p, "commit", "-qm", "x")
+        self.assertIn("No kit matches", self.run_kits("hook").stdout)
+        self.run_kits("dismiss")
+        self.assertEqual(self.run_kits("hook").stdout, "")
+        (self.p / "Package.swift").touch()
+        self.assertEqual(self.run_kits("hook").stdout, "", "dismiss without a name stops every offer")
+
+    def test_no_new_kit_note_when_a_kit_was_chosen_by_hand(self):
+        (self.p / "a").touch(); self.git(self.p, "add", "-A"); self.git(self.p, "commit", "-qm", "x")
+        self.run_kits("add", "ios")
+        self.assertEqual(self.run_kits("hook").stdout, "")
+
+    def test_headless_run_gets_no_offer(self):
+        (self.p / "Package.swift").touch()
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+        self.addCleanup(os.environ.pop, "CLAUDE_CODE_ENTRYPOINT")
+        self.assertEqual(self.run_kits("hook").stdout, "")
+
+    def test_unreadable_marker_does_not_break_the_hook(self):
+        c = json.loads(json.dumps(CATALOG)); c["web"]["detect"] = ["package.json~react"]; self.catalog(c)
+        (self.p / "package.json").write_text("react"); (self.p / "package.json").chmod(0)
+        (self.p / "Package.swift").touch()
+        self.assertIn("ios", self.run_kits("hook").stdout)
+
+    def test_add_in_worktree_changes_the_main_checkout(self):
+        (self.p / "Package.swift").touch()
+        self.git(self.p, "add", "-A"); self.git(self.p, "commit", "-qm", "x")
+        wt = self.home / "wt"; self.git(self.p, "worktree", "add", "-q", str(wt))
+        self.run_kits("add", "ios", "rev", cwd=wt)
+        self.assertEqual(self.local()["enabledPlugins"], {"glass@m": True})
+        self.assertEqual(self.servers(), {"ida"})
+        self.assertFalse((wt / ".claude").exists())
+        self.assertEqual(self.run_kits("hook", cwd=wt).stdout, "")
+        self.run_kits("remove", "ios", "rev", cwd=wt)
+        self.assertEqual((self.local(), self.servers()), ({}, set()))
+
+    def test_hook_suggests_then_stops(self):
+        (self.p / "Package.swift").touch()
+        out = self.run_kits("hook").stdout
+        self.assertIn("ios (found Package.swift)", out)
+        self.assertIn(f"`{SRC} dismiss <kit>`", out)
+        self.run_kits("dismiss", "ios")
+        self.assertEqual(self.run_kits("hook").stdout, "")
+
+    def test_worktree_follows_the_main_checkout(self):
+        (self.p / "Package.swift").touch(); (self.p / "vite.config.ts").touch()
+        self.git(self.p, "add", "-A"); self.git(self.p, "commit", "-qm", "x")
+        self.run_kits("dismiss", "web")
+        wt = self.home / "wt"
+        self.git(self.p, "worktree", "add", "-q", str(wt))
+        out = self.run_kits("hook", cwd=wt).stdout
+        self.assertIn("ios", out)
+        self.assertNotIn("web", out)
+
+    def test_hook_from_subfolder_checks_whole_repo(self):
+        (self.p / "Package.swift").touch(); (self.p / "sub").mkdir()
+        self.assertIn("ios", self.run_kits("hook", cwd=self.p / "sub").stdout)
+
+    def test_folder_of_projects_is_not_a_project(self):
+        d = self.home / "all"; (d / "app").mkdir(parents=True); (d / "app/Package.swift").touch()
+        self.assertEqual(self.run_kits("hook", cwd=d).stdout, "")
+
+    def test_without_a_catalog_only_the_hook_is_silent(self):
+        (self.kits / "kits.json").unlink()
+        self.assertEqual(self.run_kits("hook").stdout, "")
+        self.assertIn("No kits yet", self.run_kits("list", ok=False).stderr)
+
+    def test_other_config_folder(self):
+        other = self.home / "other"; shutil.copytree(self.home / ".claude", other)
+        self.catalog({})
+        os.environ["CLAUDE_CONFIG_DIR"] = str(other)
+        self.addCleanup(os.environ.pop, "CLAUDE_CONFIG_DIR")
+        self.run_kits("sync"); self.run_kits("add", "ios")
+        self.assertIn("swift-a", json.loads((other / "settings.json").read_text())["skillOverrides"])
+        self.assertEqual((self.home / ".claude/settings.json").read_text(), "{}")
+        self.assertEqual(self.local()["enabledPlugins"], {"glass@m": True})
+
+    def test_home_is_refused(self):
+        self.assertNotEqual(self.run_kits("add", "ios", cwd=self.home, ok=False).returncode, 0)
+
+    def test_sync_turns_kit_items_off_only(self):
+        s = self.home / ".claude/settings.json"
+        s.write_text('{"model": "x", "enabledPlugins": {"glass@m": true, "other@m": true}}')
+        self.run_kits("sync")
+        got = json.loads(s.read_text())
+        self.assertEqual(got["enabledPlugins"], {"glass@m": False, "other@m": True})
+        self.assertEqual(got["skillOverrides"]["swift-a"], "user-invocable-only")
+        self.assertEqual(got["model"], "x")
+
+
+if __name__ == "__main__":
+    unittest.main()
