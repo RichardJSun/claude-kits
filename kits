@@ -1,0 +1,5 @@
+#!/bin/sh
+# Start uv in this folder, not in the project: uv runs a .venv/bin/python that it finds in the current folder,
+# and a cloned project can contain one.
+here=$(dirname "$(readlink -f "$0")")
+KITS_PROJECT=$PWD exec uv run --directory "$here" --no-cache --script kits.py "$@"

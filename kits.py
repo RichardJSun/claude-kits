@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --no-cache --script
+# Run this through the `kits` launcher beside it.
 # /// script
 # requires-python = ">=3.9"
 # dependencies = []
@@ -6,23 +6,25 @@
 """Turn groups of Claude Code skills, plugins and MCP servers on per project.
 
 kits list              every kit, and which are on here
-kits detect            kits whose marker files exist in this project
+kits detect            kits whose detect patterns match a file in this project
 kits add <kit>...      turn kits on for this project
 kits remove <kit>...   turn kits off for this project
 kits dismiss [<kit>...]  stop suggesting these kits for this project, or any kit if you name none
 kits sync              switch everything in kits.json off globally, and report names that are not installed
 kits hook              SessionStart hook: suggest kits that match and are not on, or a new kit if none match
 """
-import fcntl, fnmatch, json, os, re, subprocess, sys, tempfile
+import fcntl, fnmatch, json, os, re, secrets, subprocess, sys, tempfile
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve()
+SCRIPT = Path(__file__).resolve().with_name("kits")
 HOME = Path.home()
 CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").resolve()
 CLAUDE_JSON = (CONFIG if os.environ.get("CLAUDE_CONFIG_DIR") else HOME) / ".claude.json"
 # The user's own files. They stay outside the plugin folder, which every plugin update replaces.
 CATALOG = CONFIG / "kits/kits.json"
 MCP = CONFIG / "kits/mcp.json"
+# A random ID that marks the records we wrote, so that a record shipped inside someone else's repo is ignored.
+OWNER = CONFIG / "kits/owner"
 SETTINGS = ".claude/settings.local.json"
 # What kits did in this project: {"on": [kit], "dismissed": [kit], "servers": [MCP server we added],
 # "previous": {settings block: {item: the value before we turned it on, or null}}}
@@ -48,12 +50,18 @@ def save(path, data):
 
 
 def load_record(root):
-    return {"on": [], "dismissed": [], "servers": [], "previous": {}, **load(root / RECORD)}
+    record = load(root / RECORD)
+    if not OWNER.exists() or record.get("owner") != OWNER.read_text():
+        record = {}
+    return {"on": [], "dismissed": [], "servers": [], "previous": {}, **record}
 
 
 def save_record(root, record):
-    if any(record.values()):
-        save(root / RECORD, record)
+    if any(v for k, v in record.items() if k != "owner"):
+        if not OWNER.exists():
+            OWNER.write_text(secrets.token_hex(16))
+            OWNER.chmod(0o600)
+        save(root / RECORD, {**record, "owner": OWNER.read_text()})
     else:
         (root / RECORD).unlink(missing_ok=True)
 
@@ -77,7 +85,7 @@ def git(root, *args):
 def find_roots():
     """The folder to scan, and the folder whose settings apply. They differ in a git worktree:
     Claude Code reads the main checkout's local settings and MCP servers there."""
-    cwd = Path.cwd()
+    cwd = Path(os.environ.get("KITS_PROJECT") or Path.cwd())
     checkout = Path(git(cwd, "rev-parse", "--show-toplevel") or cwd).resolve()
     common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     main = Path(common).resolve().parent if common and Path(common).name == ".git" else checkout
@@ -118,7 +126,7 @@ def detect(root, kits):
             pattern, _, text = rule.partition("~")
             match = next((p for p in found if matches(p, pattern, text)), None)
             if match:
-                hits[name] = str(match.relative_to(root))
+                hits[name] = pattern  # not the file's name: Claude reads this, and the project chose that name
                 break
     return hits
 

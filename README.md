@@ -17,28 +17,30 @@ You need [uv](https://docs.astral.sh/uv/), git 2.31 or later, and macOS or Linux
 /plugin install kits@claude-kits
 ```
 
-The plugin contains a script, `kits.py`, and a skill, `project-kits`, that teaches Claude to use it. Start a new session and ask Claude: "Load the project-kits skill and sort my setup into kits."
+The plugin has three parts: a `kits` command, a `project-kits` skill that teaches Claude to use it, and a hook that runs `kits hook` at the start of each session to check whether a kit matches. uv runs the command.
 
-Claude lists what you have installed and proposes which items stay on everywhere and which go into kits. When you agree, it backs up your settings, writes your kits to `~/.claude/kits/kits.json`, and switches everything in them off.
+Start a new session and ask Claude: "Load the project-kits skill and sort my setup into kits."
+
+Claude lists what you have installed and proposes which items stay on everywhere and which go into kits. When you agree, it backs up your settings to `~/.claude/kits/backup/`, writes your kits to `~/.claude/kits/kits.json`, and switches everything in them off. Start a new session afterwards.
 
 ## Use
 
-Claude runs these commands for you.
+Tell Claude what you want, for example "turn on the web kit", and it runs these commands for you.
 
 | Command | What it does |
 | --- | --- |
-| `kits.py list` | Shows every kit and which ones are on in this project |
-| `kits.py detect` | Shows the kits that match the files in this project |
-| `kits.py add web` | Turns a kit on for this project |
-| `kits.py remove web` | Turns it off and restores the settings that this project had before |
-| `kits.py dismiss web` | Stops the offer for this project; without a kit name, stops every offer |
-| `kits.py sync` | Switches the skills and plugins in `kits.json` off globally; projects that have a kit on keep it |
+| `kits list` | Shows every kit and which ones are on in this project |
+| `kits detect` | Shows the kits that match the files in this project |
+| `kits add web` | Turns a kit on for this project |
+| `kits remove web` | Turns it off and restores the settings that this project had before |
+| `kits dismiss web` | Stops the offer for this project; without a kit name, stops every offer |
+| `kits sync` | Switches the skills and plugins in `kits.json` off globally; projects that have a kit on keep it |
 
-To run them yourself, clone this repo, or use the installed copy at `~/.claude/plugins/cache/claude-kits/kits/<version>/kits.py`.
+To run them yourself, clone this repo and use its `kits` file. To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
 
 ## Write a kit
 
-Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. [`examples/kits.json`](examples/kits.json) has more examples. Run `kits.py sync` after a change.
+Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. Run `kits sync` after a change. This one has three kits, and [`examples/kits.json`](examples/kits.json) has more.
 
 ```json
 {
@@ -64,8 +66,8 @@ Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. [`ex
 | Field | Meaning |
 | --- | --- |
 | `about` | When to choose this kit. The only required field. |
-| `needs` | Other kits to turn on with this one |
-| `detect` | File names that show the kit fits. `pattern~regex` also checks the file's text. |
+| `needs` | Other kits to turn on with this one. They turn off again when nothing needs them. |
+| `detect` | File names that show the kit fits. One match is enough. `pattern~regex` also checks the file's text. |
 | `skills` | Folder names in `~/.claude/skills` |
 | `plugins` | Names as `claude plugin list` shows them |
 | `mcp` | Names of servers in `~/.claude/kits/mcp.json` |
@@ -76,7 +78,7 @@ Claude Code can switch an MCP server off in one project at a time, but not in al
 { "blender": { "type": "stdio", "command": "blender-mcp" } }
 ```
 
-Remove the original with `claude mcp remove blender --scope user`. The setup does both steps for you.
+Then remove the server from all projects with `claude mcp remove blender --scope user`. The setup does both steps for you. A definition can contain keys, so make the file private with `chmod 600 ~/.claude/kits/mcp.json`.
 
 ## Reference files
 
@@ -91,7 +93,7 @@ description: Datasheets and pinouts for the parts on our boards. Use when a ques
 The datasheets are in `~/Reference/pcb`. File names are lower-case part numbers. Read the one you need.
 ```
 
-Add the skill to a kit in `kits.json`, then run `kits.py sync`:
+Add the skill to a kit in `kits.json`, then run `kits sync`:
 
 ```json
 "pcb": {
@@ -105,12 +107,12 @@ Claude asks before it opens a file outside the project. To stop the question, ad
 
 ## Files it changes
 
-`sync` edits `~/.claude/settings.json`. It sets plugins to `false` and skills to `user-invocable-only`, so you can still type `/name` for a skill that is off.
+`sync` edits `~/.claude/settings.json`. It sets plugins to `false` in `enabledPlugins` and skills to `user-invocable-only` in `skillOverrides`, so you can still type `/name` for a skill that is off.
 
 `add`, `remove` and `dismiss` change one project:
 
 - `.claude/settings.local.json` turns the skills and plugins on.
-- `.claude/kits.local.json` records which kits are on or dismissed, and the settings that `remove` restores.
+- `.claude/kits.local.json` records which kits are on or dismissed, and the settings that `remove` restores. It carries a random ID from `~/.claude/kits/owner`, and a record without your ID is ignored, so a repo that you clone cannot turn kits on.
 - `claude mcp` adds and removes the project's MCP servers.
 
 Both files stay out of git through `.git/info/exclude`. If your project already tracks `settings.local.json`, `add` still works, but the change shows up in `git status` and you should not commit it.
@@ -122,19 +124,19 @@ In a git worktree, the kits apply to the main checkout and all its worktrees.
 - Detection looks three folders deep and at no more than 5,000 files and folders. Outside a git repo it looks only at the top folder.
 - Skills change at once. Plugins need `/reload-plugins`, and MCP servers need a new session. `add` tells you which applies.
 - `claude -p` and Agent SDK sessions use the kits that are on, but get no offer, because nobody is there to answer.
-- Skills, plugins and MCP servers that you install later are on everywhere until you add them to a kit.
+- Skills and plugins that you install later are on everywhere until you add them to a kit and run `kits sync`. For an MCP server, follow the steps in "Write a kit".
 
 ## Uninstall
 
-1. In each project that uses kits, run `kits.py list`, then `kits.py remove` with the names of the kits that are on.
-2. In `~/.claude/settings.json`, delete the `skillOverrides` and `enabledPlugins` entries for the items in `kits.json`. The setup's backup in `~/.claude/kits/backup/` shows the values from before.
+1. In each project that uses kits, run `kits list`, then `kits remove` with the names of the kits that are on.
+2. In `~/.claude/settings.json`, delete the `skillOverrides` and `enabledPlugins` entries for the items in `kits.json`. If Claude did the setup, `~/.claude/kits/backup/` shows the values from before.
 3. Add back the MCP servers in `mcp.json` with `claude mcp add-json <name> '<definition>' --scope user`.
 4. Run `/plugin uninstall kits@claude-kits` and delete `~/.claude/kits`.
 
 ## Tests
 
 ```
-./test_kits.py
+./test_kits
 ```
 
 The tests use a temporary home folder and a fake `claude` command, so they do not touch your setup.

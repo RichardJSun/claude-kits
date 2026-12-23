@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/kits.py\" hook",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/kits\" hook",
             "timeout": 10
           }
         ]
