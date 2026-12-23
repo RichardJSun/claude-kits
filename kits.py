@@ -59,7 +59,9 @@ def save(path, data, private=False):
 
 
 def load_record(root):
-    record = load(root / RECORD) if (root / RECORD).is_file() else {}  # a repo can ship a link to a device
+    path = root / RECORD
+    # A cloned repo can ship this file. One that we wrote is small, and is not a link to another project's record.
+    record = {} if path.is_symlink() or path.exists() and path.stat().st_size > 100_000 else load(path)
     if not isinstance(record, dict) or not OWNER.exists() or record.get("owner") != OWNER.read_text():
         record = {}
     return {"on": [], "dismissed": [], "servers": [], "previous": {}, **record}
@@ -96,7 +98,7 @@ def connectors(kits, names):
 
 def desktop_connector_ids():
     """Read from the app's session records, the only place that has both the names and the IDs. The newest list wins."""
-    for path in sorted(DESKTOP_SESSIONS.glob("*/*/*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(DESKTOP_SESSIONS.glob("*/*/local_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         servers = load(path).get("remoteMcpServersConfig")
         if servers:
             return {CONNECTOR + s["name"]: s["uuid"] for s in servers}
@@ -283,8 +285,8 @@ def sync(kits):
         if not (CONFIG / "skills" / skill / "SKILL.md").exists():
             missing.append(skill)
     for plugin in sorted(items(kits, "plugins")):
-        # @synced and @inline plugins come from the claude.ai account, not from an install here.
-        is_installed = plugin in installed or plugin.endswith(("@synced", "@inline"))
+        # @synced and @inline plugins come from the claude.ai account, and @builtin ones from Claude Code itself.
+        is_installed = plugin in installed or plugin.endswith(("@synced", "@inline", "@builtin"))
         plugins[plugin] = is_installed and plugin in items(stay_on, "plugins")
         if not is_installed:
             missing.append(plugin)

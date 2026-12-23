@@ -284,10 +284,13 @@ class Kits(unittest.TestCase):
         self.run_kits("add", "office", cwd=self.repo("other"))  # creates the owner ID
         (self.p / ".claude").mkdir(exist_ok=True)
         record = self.p / ".claude/kits.local.json"
-        record.symlink_to("/dev/zero")
+        for target in ("/dev/zero", self.home / "other/.claude/kits.local.json"):
+            record.symlink_to(target)
+            self.assertEqual(self.held(), {"claude.ai Gmail": None})
+            record.unlink()
+        record.write_text((self.home / "other/.claude/kits.local.json").read_text() + " " * 100_000)
         self.assertEqual(self.held(), {"claude.ai Gmail": None})
-        record.unlink()
-        for text in ("[]", "[" * 200_000, "{oops"):
+        for text in ("[]", "[" * 90_000, "{oops"):
             record.write_text(text)
             self.assertEqual(self.held(), {"claude.ai Gmail": None})
         self.assertNotEqual(self.run_kits("add", "office", ok=False).returncode, 0)  # never overwrites the file
@@ -328,6 +331,7 @@ class Kits(unittest.TestCase):
                                     {"remoteMcpServersConfig": [{"name": "Gmail", "uuid": "id-1"}]}, {"cwd": "/"}]):
             (folder / f"local_{n}.json").write_text(json.dumps(record))
             os.utime(folder / f"local_{n}.json", (n, n))
+        (folder / "account-plugins-sent.json").write_text('["a"]')  # the app keeps other files there too
         self.run_kits("sync")
         self.assertEqual(self.held(), {"claude.ai Gmail": "id-1"})
 
@@ -379,12 +383,12 @@ class Kits(unittest.TestCase):
     def test_global_kits_are_on_everywhere_with_the_kits_they_need(self):
         self.install("swift-a", "shared", "react-a", "re-a", "tidy", plugins=["glass@m", "fmt@m"])
         self.catalog({**CATALOG, "ios": {**CATALOG["ios"], "global": True, "needs": ["rev"]},
-                      "tools": {"about": "t", "global": True, "skills": ["tidy"], "plugins": ["fmt@m", "typo@m"]}})
+                      "tools": {"about": "t", "global": True, "skills": ["tidy"], "plugins": ["fmt@m", "typo@m", "tips@builtin"]}})
         (self.home / ".claude/settings.json").write_text(json.dumps(
             {"skillOverrides": {"swift-a": "user-invocable-only"}, "enabledPlugins": {"glass@m": False}}))
         out = self.run_kits("sync").stdout
         self.assertEqual(self.settings()["skillOverrides"], {"react-a": "user-invocable-only"})  # "shared" is in ios too
-        self.assertEqual(self.settings()["enabledPlugins"], {"glass@m": True, "fmt@m": True, "typo@m": False})
+        self.assertEqual(self.settings()["enabledPlugins"], {"glass@m": True, "fmt@m": True, "typo@m": False, "tips@builtin": True})
         self.assertEqual(set(self.user_servers()), {"ida"})
         self.assertIn("not installed (renamed or removed?): typo@m", out)
         self.assertEqual(self.run_kits("sync").returncode, 0)  # a second run has nothing to add
