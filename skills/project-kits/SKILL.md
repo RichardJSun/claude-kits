@@ -9,14 +9,16 @@ Specialist skills, plugins and MCP servers are installed but switched off global
 
 The command is `${CLAUDE_PLUGIN_ROOT}/kits`, written as `kits` below. It writes to `.claude/` in the project and to `~/.claude`. If the sandbox blocks that, run it with the sandbox off.
 
+A hook runs at the start of each session. If its note says that kits match, follow "Set up a project". If it says that no kit matches and the user agrees to look for one, follow "When no kit fits".
+
 ## Set up a project
 
 1. In the project, run `kits detect`. It prints the kits whose `detect` patterns match a file, then the kits that have no patterns.
 2. Choose the detected kits that fit, plus any that the user's task needs. Add few kits, because each one adds text to every session in the project. `kits list` describes them all.
-3. When the user agrees, run `kits add <kit>...`. If they say no, run `kits dismiss <kit>...`, or `kits dismiss` to stop every offer in this project. No answer is not a no. To undo a dismissal, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
+3. When the user agrees, run `kits add <kit>...`. If they turn down a kit, run `kits dismiss <kit>...`. If they want no more offers in this project, run `kits dismiss` without a name. No answer is not a no. To undo a dismissal, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
 4. Tell the user which kits are on, and pass on the reload step that `add` prints.
 
-`kits remove <kit>...` puts back the values from before the kit. In a git worktree, both commands change the main checkout, and the kits then apply to all its worktrees.
+`kits remove <kit>...` puts back the settings that the project had before the kit. In a git worktree, `add` and `remove` change the main checkout, and the kits then apply to all its worktrees.
 
 ## One-off use
 
@@ -28,19 +30,21 @@ Use this when the work needs specialist knowledge or a tool that no kit covers, 
 
 1. Look for candidates. Start with what is already installed. Then run `npx autoskills@latest --dry-run` in the project root. It is a third-party tool that needs Node. It reads the project's stack, lists matching skills and writes nothing. After that, try `npx skills@latest find <topic>`, the user's plugin marketplaces and the web.
 2. Compare them with `kits.json`. Search results often repeat a skill that a kit already has under another name.
-3. Read each candidate at its original source, including its scripts. A place in a catalog or a high star count is not a safety check.
-4. When your current task is done, offer the result in one line. Name the skill, its source, and the kit it would go in. Offer each one once per session.
-5. When the user agrees, install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`. Then run `kits sync` and `kits add <kit>`.
+3. Read each candidate at its original source, including its scripts. A listing in a skill directory or a high star count is not a safety check.
+4. Offer the result in one line. If the current task needs it, offer it now. Otherwise wait until the task is done. Name the skill, its source, and the kit it would go in. Offer each one once per session.
+5. When the user agrees, install it for all projects (`npx skills@latest add <owner>/<repo> --skill <name> -g` for a skill, `claude plugin install <name>@<marketplace>` for a plugin). For an MCP server, follow "Sort something new".
+6. Add it to a kit whose `about` fits, or create a new kit. For `detect`, use a file that marks this kind of project, such as `project.godot` or `*.kicad_pro`.
+7. Run `kits sync`, which switches it off everywhere, then `kits add <kit>`, which turns it on in this project.
 
 If a skill fits only this one project, install it in the project (`skills add` without `-g`) and leave the catalog alone. The new files show up in git, so tell the user.
 
 ## Sort something new
 
-New skills and plugins are on everywhere at first. If one is useful in nearly every project, leave it. Otherwise add its name to a kit in `kits.json`, then run `kits sync`. `sync` also lists catalog names that are no longer installed. After a rename, fix the name in `kits.json`, because the renamed skill is on everywhere until you do.
+New skills and plugins are on everywhere at first. If one is useful in nearly every project, leave it. Otherwise add its name to a kit in `kits.json`, then run `kits sync`. `sync` also lists catalog names that are no longer installed. If an update renamed a skill, fix the name in `kits.json`, because the renamed skill is on everywhere until you do.
 
-For an MCP server, put its definition in `~/.claude/kits/mcp.json` (mode 600, because it can hold keys), add its name to a kit's `mcp` list, and remove it with `claude mcp remove <name> --scope user`.
+For an MCP server, put its definition in `~/.claude/kits/mcp.json` (mode 600, because it can hold keys) as `{"<name>": {"type": "stdio", "command": "..."}}`, add its name to a kit's `mcp` list, and remove it with `claude mcp remove <name> --scope user`.
 
-For reference files, such as datasheets or a brand guide, write a small skill in `~/.claude/skills` that names their folder and says when to read them. Then add that skill to a kit.
+For reference files, such as datasheets or a brand guide, write a small skill in `~/.claude/skills` that names their folder and says when to read them. Then add that skill to a kit and run `kits sync`.
 
 ## Catalog fields
 
@@ -64,11 +68,11 @@ For reference files, such as datasheets or a brand guide, write a small skill in
 
 1. Copy `~/.claude/settings.json` to `~/.claude/kits/backup/settings.json`. Save the user-scope MCP servers (`mcpServers` in `~/.claude.json`) to `~/.claude/kits/backup/mcp-servers.json` with mode 600, because they can hold keys.
 2. List what is installed: the folders in `~/.claude/skills`, `claude plugin list --json`, and the user-scope MCP servers.
-3. Sort the list. Keep what helps in nearly every project on. Group the rest by the kind of project that needs it. An item can be in more than one kit. `${CLAUDE_PLUGIN_ROOT}/examples/kits.json` shows the shape and useful `detect` patterns.
+3. Sort the list. Keep what helps in nearly every project on. Group the rest by the kind of project that needs it. Keep this plugin on. An item can be in more than one kit. For names that end in `@synced`, see "Account plugins from claude.ai". `${CLAUDE_PLUGIN_ROOT}/examples/kits.json` shows the shape and useful `detect` patterns.
 4. Show the user the groups and what stays on. Continue when they agree.
 5. Write `~/.claude/kits/kits.json`. Move the definitions of kit MCP servers to `~/.claude/kits/mcp.json` with mode 600, and remove those servers from user scope.
-6. Run `kits sync`. Setup is done when it reports no missing names and `kits detect` gives the right kits in two or three of the user's real projects.
+6. Run `kits sync`. Setup is done when it reports no missing names and `kits detect` gives the right kits in two or three of the user's real projects. Then tell the user to start a new session.
 
 ## Account plugins from claude.ai
 
-The terminal loads them as `<name>@synced`. The Claude desktop app loads them as `<name>@inline`. To put one in a kit, list both names in its `plugins`. New account plugins are on at first.
+Plugins that the user turned on in their claude.ai account also load in Claude Code. The terminal loads them as `<name>@synced`. The Claude desktop app loads them as `<name>@inline`. To put one in a kit, list both names in its `plugins`, so that the kit works in both apps. New account plugins are on at first.
