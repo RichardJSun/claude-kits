@@ -6,9 +6,9 @@ A kit does not install anything. Add the kits you want to your `~/.claude/kits/k
 
 ## Skills
 
-Before you install a skill, look in `~/.claude/skills`. If you already have a different skill with the same name, the install command replaces it.
+Install a skill with `npx skills@latest add <source> --skill <name> -g`. The source is a GitHub repo, as `owner/repo`. The `-g` installs it for all projects. When the skill is in a kit in your `kits.json`, run `kits sync` to switch it off until the kit is on.
 
-Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g` installs it for all projects, and `kits sync` then switches it off until its kit is on.
+Before you install a skill, look in `~/.claude/skills`. If you already have a different skill with the same name, the install command replaces it. To keep both, see ["Skills with the same name"](../README.md#skills-with-the-same-name).
 
 | Skill | Source |
 | --- | --- |
@@ -17,8 +17,6 @@ Install a skill with `npx skills@latest add <source> --skill <name> -g`. The `-g
 | `apple-design` | `dickwu/apple-design-skill` |
 | `swiftui-expert-skill` | `AvdLee/SwiftUI-Agent-Skill` |
 | `vercel-react-best-practices`, `vercel-composition-patterns`, `vercel-react-native-skills` | `vercel-labs/agent-skills` |
-
-The `apple-design` skill from `dickwu/apple-design-skill` covers Apple's design guidelines. `emilkowalski/skills` has a different skill with the same name, which is about motion on the web. To have both, wrap one of them as a plugin, as ["Skills with the same name"](../README.md#skills-with-the-same-name) explains.
 
 ## Plugins
 

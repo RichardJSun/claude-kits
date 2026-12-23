@@ -10,11 +10,13 @@ kits detect            kits whose detect patterns match a file in this project
 kits add <kit>...      turn kits on for this project
 kits remove <kit>...   turn kits off for this project
 kits dismiss [<kit>...]  stop suggesting these kits for this project, or any kit if you name none
-kits sync              switch everything in kits.json off globally, except global kits, and report names that are not installed
+kits sync              apply kits.json: its items are off globally, except global kits, and projects with kits on are updated
+kits share <kit>...    write kits to this project's .claude/kits.json, for the people you share the repo with
+kits add repo:<kit>    turn on a kit from this project's .claude/kits.json, for this project only
 kits held              claude.ai connectors that are in a kit but off here, as JSON for the mod
 kits hook              SessionStart hook: suggest kits that match and are not on, or a new kit if none match
 """
-import fcntl, fnmatch, json, os, re, secrets, subprocess, sys, tempfile
+import contextlib, fcntl, fnmatch, hashlib, json, os, re, secrets, subprocess, sys, tempfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("kits")
@@ -29,13 +31,33 @@ OWNER = CONFIG / "kits/owner"
 # {connector name: the ID that the Claude desktop app uses as its server name}
 CONNECTOR_IDS = CONFIG / "kits/connectors.json"
 DESKTOP_SESSIONS = HOME / "Library/Application Support/Claude/claude-code-sessions"
+# Where `npx skills` and Claude Code note the source of each skill and marketplace.
+SKILL_LOCK = HOME / ".agents/.skill-lock.json"
+MARKETPLACES = CONFIG / "plugins/known_marketplaces.json"
 CONNECTOR = "claude.ai "  # how Claude Code starts the name of a connector from the user's claude.ai account
 SETTINGS = ".claude/settings.local.json"
-# What kits did in this project: {"on": [kit], "dismissed": [kit], "servers": [MCP server we added],
-# "previous": {settings block: {item: the value before we turned it on, or null}}}
+# What kits did in this project: {"on": [kit], "dismissed": [kit], "servers": {MCP server we added: hash of its definition},
+# "previous": {settings block: {item: the value before we turned it on, or null}}, "applied_to": this folder}.
+# "applied_to" is null while a change is not finished. Another folder there means that the project was moved.
 RECORD = ".claude/kits.local.json"
+# The kits that a repo offers to everyone who works in it:
+# {"kits": {name: kit}, "skills": {skill: its source}, "marketplaces": {marketplace: its source}}
+TEAM = ".claude/kits.json"
+# The repo kits that the user turned on, by project: {project: {"kits": {name: kit}, "on_everywhere": [item]}}. This copy
+# counts, not the repo's file, so that a pull cannot turn anything on. `on_everywhere` lists the items that were on in
+# every project before.
+REPOS = CONFIG / "kits/repos.json"
+REPO = "repo:"  # how the names of repo kits start, so that they never mix with the user's own kits
+# What the names and sources in that file may look like. Claude reads kit names before the user agrees to anything, so
+# those are too short for a sentence. It runs commands made from the other names and the sources.
+KIT_NAME = r"(?=.{1,30}$)[A-Za-z0-9]+(-[A-Za-z0-9]+){0,2}"
+NAME = r"[A-Za-z0-9][\w.-]{0,63}"
+SOURCE = r"(?=.{1,200}$)(https://|git@)?[A-Za-z0-9][\w.-]*([:/][\w.-]+)+"
+CONNECTOR_NAME = r"claude\.ai [\w .&'()-]{1,60}"
 # settings block: (key in kits.json, value that turns an item on)
 BLOCKS = {"skillOverrides": ("skills", "on"), "enabledPlugins": ("plugins", True)}
+# How the names of plugins end that nobody installs: they come from the claude.ai account or from Claude Code itself.
+SUPPLIED = ("@synced", "@inline", "@builtin")
 SKIP = {"node_modules", "Pods", "DerivedData", "build", "dist", "target", "vendor", "venv", "Carthage"}
 MAX_DEPTH, MAX_ENTRIES = 3, 5000
 
@@ -58,17 +80,44 @@ def save(path, data, private=False):
         raise
 
 
+def load_shipped(root, name):
+    """A file that a cloned repo can contain. Ours are small, and no link leads from them to another project."""
+    path = root / name
+    is_ours = path.is_file() and path.resolve().is_relative_to(root) and path.stat().st_size <= 100_000
+    return load(path) if is_ours else {}
+
+
+def refuse_links(root, *names):
+    outside = [name for name in names if not (root / name).resolve().is_relative_to(root)]
+    if outside:
+        sys.exit(f"In {root}, a link leads from {' and '.join(outside)} to a place outside the project, so this would change "
+                 "files there. Nothing was changed. Use a real .claude folder with real files.")
+
+
+@contextlib.contextmanager
+def locked():
+    """One change at a time, across sessions."""
+    CATALOG.parent.mkdir(parents=True, exist_ok=True)
+    folder = os.open(CATALOG.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(folder)
+
+
 def load_record(root):
-    path = root / RECORD
-    # A cloned repo can ship this file. One that we wrote is small, and is not a link to another project's record.
-    record = {} if path.is_symlink() or path.exists() and path.stat().st_size > 100_000 else load(path)
+    record = load_shipped(root, RECORD)
     if not isinstance(record, dict) or not OWNER.exists() or record.get("owner") != OWNER.read_text():
         record = {}
-    return {"on": [], "dismissed": [], "servers": [], "previous": {}, **record}
+    record = {"on": [], "dismissed": [], "servers": {}, "previous": {}, "applied_to": str(root), **record}
+    if isinstance(record["servers"], list):  # written by version 0.2, without the hashes
+        record["servers"] = dict.fromkeys(record["servers"])
+    return record
 
 
 def save_record(root, record):
-    if any(v for k, v in record.items() if k != "owner"):
+    if any(record[k] for k in ("on", "dismissed", "servers", "previous")):
         if not OWNER.exists():
             OWNER.write_text(secrets.token_hex(16))
             OWNER.chmod(0o600)
@@ -96,6 +145,40 @@ def connectors(kits, names):
     return {m for k in with_needs(kits, names) for m in kits[k].get("mcp", []) if m.startswith(CONNECTOR)}
 
 
+def leading(kits, names):
+    """These kits without the ones that come along with another of them."""
+    comes_with = {name: with_needs(kits, [name]) for name in names}
+    return [n for n in names if not any(n in comes_with[m] and m not in comes_with[n] for m in names)]
+
+
+def listed(kits, names, key):
+    return {item for name in names for item in kits[name].get(key, [])}
+
+
+def is_personal(skill):
+    return (CONFIG / "skills" / skill / "SKILL.md").exists()
+
+
+def on_everywhere(kits, key, items):
+    """Which of these skills or plugins are on in every project, apart from those that the next `sync` switches off."""
+    settings = load(CONFIG / "settings.json")
+    if key == "skills":
+        overrides = settings.get("skillOverrides", {})
+        on = {s for s in items if is_personal(s) and overrides.get(s, "on") in ("on", "name-only")}
+    else:
+        on = {p for p in items if settings.get("enabledPlugins", {}).get(p, p.endswith(SUPPLIED))}
+    return on - (listed(kits, kits, key) - listed(kits, everywhere(kits), key))
+
+
+def in_no_kit(kits):
+    """What is installed and on everywhere without being in a kit. Connectors are not included."""
+    found = {"skills": {p.parent.name for p in (CONFIG / "skills").glob("*/SKILL.md")},
+             "plugins": set(load(CONFIG / "settings.json").get("enabledPlugins", {}))}
+    on = {key: on_everywhere(kits, key, items) for key, items in found.items()}
+    on["mcp"] = set(load(CLAUDE_JSON).get("mcpServers") or {})
+    return {key: items - listed(kits, kits, key) for key, items in on.items()}
+
+
 def desktop_connector_ids():
     """Read from the app's session records, the only place that has both the names and the IDs. The newest list wins."""
     for path in sorted(DESKTOP_SESSIONS.glob("*/*/local_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -110,10 +193,9 @@ def git(root, *args):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def find_roots():
+def find_roots(cwd):
     """The folder to scan, and the folder whose settings apply. They differ in a git worktree:
     Claude Code reads the main checkout's local settings and MCP servers there."""
-    cwd = Path(os.environ.get("KITS_PROJECT") or Path.cwd())
     checkout = Path(git(cwd, "rev-parse", "--show-toplevel") or cwd).resolve()
     common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     main = Path(common).resolve().parent if common and Path(common).name == ".git" else checkout
@@ -160,16 +242,19 @@ def detect(root, kits):
 
 
 def keep_out_of_git(root):
+    """Returns a warning for each file that git tracks, because no ignore rule can hide those."""
     if git(root, "rev-parse", "--git-dir") is None:
-        return
+        return []
+    warnings = []
     for rel in (SETTINGS, RECORD):
         if git(root, "ls-files", rel):
-            print(f"Warning: {rel} is tracked by git here, so this change shows up in git status.")
+            warnings.append(f"Warning: git tracks {root / rel}, so this change shows up in git status.")
         elif not git(root, "check-ignore", rel):
             exclude = Path(root, git(root, "rev-parse", "--git-path", "info/exclude"))
             exclude.parent.mkdir(parents=True, exist_ok=True)
             with exclude.open("a") as f:
                 f.write(f"\n{rel}\n")
+    return warnings
 
 
 def mcp(root, *args, scope="local"):
@@ -179,14 +264,28 @@ def mcp(root, *args, scope="local"):
                  "The change is only partly made. Fix the problem and run the same command again.")
 
 
-def same_server(a, b):
+def server_hash(definition):
     """`claude mcp` adds the default type and empty fields to a definition, so those do not count."""
-    a, b = ({k: v for k, v in d.items() if v not in ([], {}, "stdio")} for d in (a, b))
-    return a == b
+    fields = {k: v for k, v in definition.items() if v not in ([], {}, "stdio")}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def record_to_change(root):
+    """The project's record, if a change to the project would lose nothing."""
+    refuse_links(root, SETTINGS, RECORD)
+    record = load_record(root)
+    own = [name for name in record["on"] if not name.startswith(REPO)]
+    if own and not CATALOG.exists():
+        sys.exit(f"{CATALOG} is missing, and {root} has kits from it on: {', '.join(own)}. Nothing was changed there. "
+                 "Restore the file and run this again. If you deleted your kits on purpose, create the file with only {} in it.")
+    return record
 
 
 def change(root, kits, names, turn_on):
-    record, settings, servers = load_record(root), load(root / SETTINGS), load(MCP)
+    """Turns kits on or off in a project. Without names, it brings the kits that are on in line with kits.json, and keeps
+    what the user changed or deleted by hand."""
+    record, settings, servers = record_to_change(root), load(root / SETTINGS), load(MCP)
+    original = json.dumps(settings)
     before = set(record["on"])
     on = (before | set(names) if turn_on else before - set(names)) & set(kits)
 
@@ -196,20 +295,30 @@ def change(root, kits, names, turn_on):
     def servers_of(kit_names):  # the mod connects the connectors, so `claude mcp` never sees them
         return items(kit_names, "mcp") - connectors(kits, kit_names)
 
-    present = set(load(CLAUDE_JSON).get("projects", {}).get(str(root), {}).get("mcpServers", {}))
-    to_add = servers_of(on) - present
-    to_remove = (set(record["servers"]) - servers_of(on)) & present
+    # A change that was not finished, or a move to another folder, can also be why an item is missing. Then it comes back.
+    is_repair = record["applied_to"] != str(root)
+    known = {} if is_repair else record["previous"]
+    known = {key: set(known.get(block, {})) for block, (key, _) in BLOCKS.items()}
+
+    present = load(CLAUDE_JSON).get("projects", {}).get(str(root), {}).get("mcpServers") or {}
+    ours = set(record["servers"]) & set(present)
+    outdated = {s for s in ours & servers_of(on) & set(servers)
+                if record["servers"][s] == server_hash(present[s]) != server_hash(servers[s])}
+    deleted = set() if is_repair else set(record["servers"]) - set(present) - servers_of(set(names) & on)
+    to_add = servers_of(on) - set(present) - deleted | outdated
+    to_remove = ours - servers_of(on)
     if to_add - set(servers):
         sys.exit(f"No definition in {MCP} for: {', '.join(sorted(to_add - set(servers)))}. Nothing was changed.")
 
     # Record first, so that a run that stops halfway can be repeated or undone.
-    record["on"] = sorted(before | on)
-    record["servers"] = sorted(set(record["servers"]) | to_add)
+    record["on"], record["applied_to"] = sorted(before | on), None
+    unchanged = {s for s in ours & set(servers) if server_hash(present[s]) == server_hash(servers[s])}
+    record["servers"].update({s: server_hash(servers[s]) for s in to_add | unchanged})
     for block, (key, _) in BLOCKS.items():
         previous = record["previous"].setdefault(block, {})
         for item in sorted(items(on, key) - set(previous)):
             previous[item] = settings.get(block, {}).get(item)
-    keep_out_of_git(root)
+    warnings = keep_out_of_git(root)
     save_record(root, record)
 
     for block, (key, value) in BLOCKS.items():
@@ -224,81 +333,105 @@ def change(root, kits, names, turn_on):
                 values[item] = old
         asked_for = items(set(names) & on, key)
         for item in sorted(items(on, key)):
-            if item in asked_for or item not in values:
+            if item in asked_for or item not in values and item not in known[key]:
                 values[item] = value
         if not values:
             del settings[block]
     if settings != load(root / SETTINGS):
         save(root / SETTINGS, settings)
+    for server in sorted(to_remove | outdated):
+        mcp(root, "remove", server)
     for server in sorted(to_add):
         mcp(root, "add-json", server, json.dumps(servers[server]))
-    for server in sorted(to_remove):
-        mcp(root, "remove", server)
 
-    record["on"] = sorted(on)
-    record["dismissed"] = sorted(set(record["dismissed"]) - on)
-    record["servers"] = sorted(set(record["servers"]) & servers_of(on))
+    record["on"], record["applied_to"] = sorted(on), str(root)
+    record["dismissed"] = sorted(set(record["dismissed"]) - (set(names) & on))
+    record["servers"] = {s: h for s, h in sorted(record["servers"].items()) if s in servers_of(on)}
     record["previous"] = {b: p for b, p in record["previous"].items() if p}
     save_record(root, record)
+    if not names and not to_add | to_remove and before == on and json.dumps(settings) == original:
+        return
 
     active = with_needs(kits, on)
+    for warning in warnings:
+        print(warning)
     print(f"{root}: kits on: {', '.join(sorted(active)) or 'none'}")
     if not turn_on and active & set(names):
         print(f"Still on, because another kit needs it: {', '.join(sorted(active & set(names)))}")
     if before - set(kits):
-        print(f"No longer in kits.json, so turned off: {', '.join(sorted(before - set(kits)))}")
+        print(f"No longer exists, so turned off: {', '.join(sorted(before - set(kits)))}")
     changed = set(names) & set(kits)
-    if items(changed, "plugins"):
+    if items(changed, "plugins") or settings.get("enabledPlugins") != json.loads(original).get("enabledPlugins"):
         print("Plugins: run /reload-plugins. If a plugin's MCP server is still missing, start a new session.")
     if to_add:
         print(f"MCP servers ({', '.join(sorted(to_add))}): run /reload-plugins. If one is still missing, start a new session.")
     to_remove -= servers_of(everywhere(kits))
     if to_remove:
         print(f"MCP servers turned off ({', '.join(sorted(to_remove))}): they keep running in open sessions. Start a new session.")
-    if turn_on and connectors(kits, changed):
-        print(f"Connectors ({', '.join(sorted(connectors(kits, changed)))}): on. "
+    held = connectors(kits, [k for k in kits if not k.startswith(REPO)])  # only the user's own kits keep connectors off
+    if turn_on and held & connectors(kits, changed):
+        print(f"Connectors ({', '.join(sorted(held & connectors(kits, changed)))}): on. "
               "If no note says that they are connected, start a new session.")
-    connectors_off = connectors(kits, changed) - connectors(kits, on | everywhere(kits))
+    connectors_off = held & connectors(kits, changed) - connectors(kits, on | everywhere(kits))
     if connectors_off:
         print(f"Connectors turned off ({', '.join(sorted(connectors_off))}): they stay in open sessions. Start a new session.")
     if items(changed, "skills"):
         print("Personal skills: no reload needed.")
 
 
+def refresh(kits):
+    """Gives each project that has kits on what was added to those kits, and takes away what was removed.
+    Claude Code lists the projects that it was opened in."""
+    done, failed = {HOME, CONFIG}, []
+    for folder in map(Path, load(CLAUDE_JSON).get("projects", {})):
+        try:
+            root = find_roots(folder)[1] if (folder / ".git").is_file() else folder  # a worktree has a .git file
+            is_on = root not in done and load_record(root)["on"]
+        except Exception as error:  # a pull can bring any content, and must not stop the other projects
+            print(f"Skipped {folder}, because its {RECORD} cannot be read: {type(error).__name__}")
+            continue
+        done.add(root)
+        if is_on:
+            try:
+                change(root, project_kits(kits, root), [], True)
+            except (OSError, SystemExit) as error:
+                failed.append(f"{root}: {error}")
+            except Exception as error:
+                failed.append(f"{root}: its {SETTINGS} or {RECORD} cannot be used ({type(error).__name__})")
+    if failed:
+        sys.exit("\n".join(["Some projects did not get the change to their kits:", *failed]))
+
+
 def sync(kits):
     path = CONFIG / "settings.json"
     settings = load(path)
     installed = load(CONFIG / "plugins/installed_plugins.json").get("plugins", {})
-    definitions, user_servers = load(MCP), load(CLAUDE_JSON).get("mcpServers", {})
+    definitions, user_servers = load(MCP), load(CLAUDE_JSON).get("mcpServers") or {}  # Claude Code can write null
     stay_on = everywhere(kits)
-
-    def items(kit_names, key):
-        return {i for k in kit_names for i in kits[k].get(key, [])}
 
     overrides, plugins = settings.setdefault("skillOverrides", {}), settings.setdefault("enabledPlugins", {})
     missing = [n for kit in kits.values() for n in kit.get("needs", []) if n not in kits]
-    for skill in sorted(items(kits, "skills")):
-        if skill not in items(stay_on, "skills"):
+    for skill in sorted(listed(kits, kits, "skills")):
+        if skill not in listed(kits, stay_on, "skills"):
             overrides[skill] = "user-invocable-only"
         elif overrides.get(skill) == "user-invocable-only":
             del overrides[skill]
-        if not (CONFIG / "skills" / skill / "SKILL.md").exists():
+        if not is_personal(skill):
             missing.append(skill)
-    for plugin in sorted(items(kits, "plugins")):
-        # @synced and @inline plugins come from the claude.ai account, and @builtin ones from Claude Code itself.
-        is_installed = plugin in installed or plugin.endswith(("@synced", "@inline", "@builtin"))
-        plugins[plugin] = is_installed and plugin in items(stay_on, "plugins")
+    for plugin in sorted(listed(kits, kits, "plugins")):
+        is_installed = plugin in installed or plugin.endswith(SUPPLIED)
+        plugins[plugin] = is_installed and plugin in listed(kits, stay_on, "plugins")
         if not is_installed:
             missing.append(plugin)
 
-    servers = items(kits, "mcp") - connectors(kits, kits)
-    servers_on = servers & items(stay_on, "mcp")
+    servers = listed(kits, kits, "mcp") - connectors(kits, kits)
+    servers_on = servers & listed(kits, stay_on, "mcp")
     missing += sorted(servers - set(definitions) - set(user_servers))
     to_add = (servers_on - set(user_servers)) & set(definitions)
     extra = (servers - servers_on) & set(user_servers)
     to_save = extra - set(definitions)
     definitions.update({s: user_servers[s] for s in to_save})
-    to_remove = {s for s in extra if same_server(user_servers[s], definitions[s])}
+    to_remove = {s for s in extra if server_hash(user_servers[s]) == server_hash(definitions[s])}
 
     for block in BLOCKS:
         if not settings[block]:
@@ -323,84 +456,295 @@ def sync(kits):
         print(f"Still on everywhere, because the definition in user scope is not the one in {MCP}: "
               f"{', '.join(sorted(extra - to_remove))}")
     if missing:
-        print(f"In kits.json but not installed (renamed or removed?): {', '.join(missing)}")
+        print(f"In a kit but not installed (renamed or removed?): {', '.join(missing)}")
     if stay_on:  # someone who has a global kit wants kits.json to describe the whole setup
-        skills = {p.parent.name for p in (CONFIG / "skills").glob("*/SKILL.md")} - set(overrides)
-        unsorted = {"skills": skills - items(kits, "skills"),
-                    "plugins": {p for p, is_on in plugins.items() if is_on} - items(kits, "plugins"),
-                    "MCP servers": set(user_servers) - servers}
-        for kind, names in unsorted.items():
+        for key, names in in_no_kit(kits).items():
             if names:
-                print(f"On everywhere but in no kit, {kind}: {', '.join(sorted(names))}")
+                print(f"On everywhere but in no kit, {'MCP servers' if key == 'mcp' else key}: {', '.join(sorted(names))}")
+
+
+def check_team(shipped, is_own=False):
+    """The repo's kits, and the sources of their skills and marketplaces. Anyone can have written the file, so only names
+    and sources that are safe to print and to use in a command get through, and `about` becomes one short line. Fields
+    that affect other projects are left out. An error quotes the file only if the text is the user's own."""
+    def check(value, pattern):
+        if not isinstance(value, str) or not re.fullmatch(pattern, value, re.ASCII):
+            what = "kit name" if pattern == KIT_NAME else "source" if pattern == SOURCE else "name"
+            sys.exit(f"{TEAM} cannot have this {what}: {value}" if is_own else f"It has a {what} that is not allowed.")
+        return value
+
+    kits = {}
+    for name, kit in shipped.get("kits", {}).items():
+        about = "".join(c for c in " ".join(str(kit.get("about", "")).split()) if c.isprintable() and c != "`")
+        kits[check(name, KIT_NAME)] = {
+            "about": about[:200],
+            "needs": [check(n, KIT_NAME) for n in kit.get("needs", [])],
+            "skills": [check(s, NAME) for s in kit.get("skills", [])],
+            "plugins": [check(p, f"{NAME}@{NAME}") for p in kit.get("plugins", [])],
+            "mcp": [check(m, CONNECTOR_NAME) for m in kit.get("mcp", [])],
+        }
+    sources = [{check(n, NAME): check(source, SOURCE) for n, source in shipped.get(key, {}).items()}
+               for key in ("skills", "marketplaces")]
+    return kits, *sources
+
+
+def load_team(checkout):
+    return check_team(load_shipped(checkout, TEAM))
+
+
+def short_source(source):
+    """`owner/repo` for a repo on GitHub. Any other address stays whole, because `owner/repo` always means GitHub."""
+    on_github = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?", source)
+    return on_github[1] if on_github else source
+
+
+def is_same_source(a, b):
+    a, b = (re.sub(r"\.git$", "", short_source(s).lower()) for s in (a, b))
+    return a == b
+
+
+def own_sources():
+    """Where the user's skills and marketplaces come from, for those that other people can install too."""
+    def address(skill):  # for a repo that is not on GitHub, `source` has only the path, without the host
+        return skill.get({"github": "source", "gitlab": "sourceUrl", "git": "sourceUrl"}.get(skill.get("sourceType")))
+
+    skills = {name: address(skill) for name, skill in load(SKILL_LOCK).get("skills", {}).items()}
+    markets = {name: m["source"].get("repo") or m["source"].get("url") for name, m in load(MARKETPLACES).items()}
+    return ({name: short_source(source) for name, source in found.items()
+             if source and re.fullmatch(SOURCE, short_source(source), re.ASCII)} for found in (skills, markets))
+
+
+def share(checkout, kits, names):
+    refuse_links(checkout, TEAM)
+    team, *sources = load_team(checkout)
+    own_skills, own_markets = own_sources()
+    not_shared, servers = set(), set()
+    for name in sorted(with_needs(kits, names)):
+        kit = kits[name]
+        theirs = team.setdefault(name, {"about": kit["about"], "needs": [], "skills": [], "plugins": [], "mcp": []})
+        theirs["needs"] += [n for n in kit.get("needs", []) if n not in theirs["needs"]]
+        for key, team_sources, own in zip(("skills", "plugins"), sources, (own_skills, own_markets)):
+            for item in kit.get(key, []):
+                origin = item.rpartition("@")[2]  # a plugin's marketplace, or the skill itself
+                if origin not in team_sources and origin not in own:
+                    not_shared.add(item)
+                    continue
+                team_sources.setdefault(origin, own.get(origin))
+                if item not in theirs[key]:
+                    theirs[key].append(item)
+        for item in kit.get("mcp", []):
+            if not item.startswith(CONNECTOR):
+                servers.add(item)
+            elif item not in theirs["mcp"]:
+                theirs["mcp"].append(item)
+    skills, markets = (dict(sorted(s.items())) for s in sources)
+    data = {"kits": {n: {k: v for k, v in kit.items() if v} for n, kit in team.items()},
+            "skills": skills, "marketplaces": markets}
+    check_team(data, is_own=True)  # so that a name that `add` would refuse fails here. The repo's own names passed above.
+    save(checkout / TEAM, data)
+    print(f"{checkout / TEAM} now has: {', '.join(team)}. Commit it to share it.")
+    if not_shared:
+        print(f"Left out, because other people have no source to install them from: {', '.join(sorted(not_shared))}")
+    if servers:
+        print(f"MCP servers left out, because a definition can hold keys: {', '.join(sorted(servers))}. "
+              "Put them in the project's .mcp.json, without keys.")
+    if git(checkout, "check-ignore", TEAM):
+        print(f"Warning: git ignores {TEAM} in this project, so a commit will not include it.")
+
+
+def project_kits(kits, root):
+    """The user's kits, and the repo kits that they turned on in this project."""
+    repo = load(REPOS).get(str(root), {}).get("kits", {})
+    return {**kits, **{REPO + name: {**kit, "needs": [REPO + n for n in kit["needs"]]} for name, kit in repo.items()}}
+
+
+def all_kits(kits):
+    """The user's kits, and the repo kits of every project without the items that were on everywhere before. This is what
+    `sync` keeps off in other projects. It leaves out the connectors of repo kits, because only the user's own kits hold
+    those, and skills that are not in the user's skills folder, because Claude Code can have one with the same name."""
+    out = dict(kits)
+    for root, repo in load(REPOS).items():
+        for name, kit in repo["kits"].items():
+            out[f"{root} {name}"] = {"skills": [s for s in kit["skills"] if s not in repo["on_everywhere"] and is_personal(s)],
+                                     "plugins": [p for p in kit["plugins"] if p not in repo["on_everywhere"]]}
+    return out
+
+
+def team_offers(kits, root, team, record):
+    """The repo's kits that have something that is off here. A kit that another one needs comes along with it, so it is
+    not named."""
+    if not team:
+        return []
+    here, everything = project_kits(kits, root), all_kits(kits)
+    active = with_needs(here, record["on"]) | everywhere(kits)
+    on = {key: listed(here, active, key) | on_everywhere(everything, key, listed(team, team, key))
+          for key in ("skills", "plugins")}
+    connectors_off = connectors(kits, kits) - connectors(here, active)
+
+    def is_off(kit):
+        return any(set(kit[key]) - on[key] for key in on) or connectors_off & set(kit["mcp"])
+
+    return [REPO + name for name in leading(team, sorted(team)) if REPO + name not in record["dismissed"]
+            and any(is_off(team[n]) for n in with_needs(team, [name]))]
+
+
+def some(offers):
+    return ", ".join(offers[:5]) + (f" and {len(offers) - 5} more" if len(offers) > 5 else "")
+
+
+def accept(root, kits, team, names):
+    """Copies repo kits to the user's own folder, as they are in the repo at this moment."""
+    repos, everything = load(REPOS), all_kits(kits)
+    chosen = {**repos.get(str(root), {}).get("kits", {}), **{name: team[name] for name in with_needs(team, names)}}
+    stays_on = sorted(i for key in ("skills", "plugins") for i in on_everywhere(everything, key, listed(chosen, chosen, key)))
+    save(REPOS, {**repos, str(root): {"kits": chosen, "on_everywhere": stays_on}})
+
+
+def forget(root):
+    """Drops the copies of repo kits that are no longer on."""
+    repos = load(REPOS)
+    if str(root) in repos:
+        repo, on = repos.pop(str(root)), with_needs(project_kits({}, root), load_record(root)["on"])
+        kits = {name: kit for name, kit in repo["kits"].items() if REPO + name in on}
+        save(REPOS, {**repos, str(root): {**repo, "kits": kits}} if kits else repos)
+
+
+def print_installs(kits, team, skill_sources, market_sources, names):
+    installed = load(CONFIG / "plugins/installed_plugins.json").get("plugins", {})
+    commands, unknown, differ = [], [], []
+    own_skills, own_markets = own_sources()
+    names = with_needs(team, names)
+    for skill in sorted(listed(team, names, "skills")):
+        source, is_here = skill_sources.get(skill), is_personal(skill)
+        if is_here and source and not is_same_source(own_skills.get(skill, source), source):
+            differ.append(f"{skill} (yours: {own_skills[skill]}, repo: {source})")
+        elif not is_here and source:
+            commands.append(f"npx skills@latest add {source} --skill {skill} -g")
+        elif not is_here:
+            unknown.append(skill)
+    for plugin in sorted(listed(team, names, "plugins")):
+        market = plugin.rpartition("@")[2]
+        source, own = market_sources.get(market), own_markets.get(market)
+        if source and own and not is_same_source(own, source):
+            differ.append(f"{plugin} (yours: {own}, repo: {source})")
+        elif plugin not in installed and (source or own):
+            if not own and f"claude plugin marketplace add {source}" not in commands:
+                commands.append(f"claude plugin marketplace add {source}")
+            commands.append(f"claude plugin install {plugin}")
+        elif plugin not in installed:
+            unknown.append(plugin)
+    if commands:
+        print("Not installed yet. Read each one at its source first. Then run these, and `kits sync` last, which keeps them "
+              "off in your other projects:", *commands, f"{SCRIPT} sync", sep="\n  ")
+    if unknown:
+        print(f"Not installed, and {TEAM} gives no source: {', '.join(unknown)}")
+    if differ:
+        print(f"Same name, but from another source than the repo's: {', '.join(differ)}")
+    new_connectors = listed(team, names, "mcp") - connectors(kits, kits)
+    if new_connectors:
+        print(f"These kits also list {len(new_connectors)} claude.ai connector(s) that are in none of your own kits. See the "
+              f"`mcp` fields in {TEAM}. To use one that you do not have, add it on claude.ai.")
 
 
 def main():
     cmd, names = (sys.argv[1] if len(sys.argv) > 1 else "help"), sys.argv[2:]
     kits = load(CATALOG)
-    if not kits and cmd in ("list", "detect", "add", "remove", "dismiss", "sync"):
+    if not kits and not load(REPOS) and (cmd in ("list", "detect", "remove", "sync", "share")
+                                         or cmd == "add" and not all(n.startswith(REPO) for n in names)):
         sys.exit(f"No kits yet. Create {CATALOG} (example: {SCRIPT.parent / 'examples/kits.json'}), "
                  "or ask Claude to load the project-kits skill and sort your setup into kits.")
     if cmd == "sync":
-        return sync(kits)
-    checkout, root = find_roots()
+        with locked():
+            sync(all_kits(kits))
+            return refresh(kits)
+    checkout, root = find_roots(Path(os.environ.get("KITS_PROJECT") or Path.cwd()))
     try:
         record = load_record(root)
     except Exception:
         if cmd != "held":
             raise
         record = {"on": []}  # a broken record can come with a cloned repo, and must not turn connectors on
+    try:
+        team, *sources = load_team(checkout) if cmd in ("list", "add", "dismiss", "hook") else ({}, {}, {})
+    except (Exception, SystemExit) as error:
+        if cmd == "list" or cmd == "add" and any(n.startswith(REPO) for n in names):
+            print(f"Cannot use {TEAM}: {error}", file=sys.stderr)
+        team, sources = {}, ({}, {})  # the user's own kits work without it
+    here = project_kits(kits, root)
     always = everywhere(kits)
-    active = with_needs(kits, record["on"]) | always
-    unknown = [n for n in names if n not in kits and not (cmd == "remove" and n in record["on"])]
+    active = with_needs(here, record["on"]) | always
+    offered = [REPO + name for name in team]
+    known = {"add": [*kits, *offered], "dismiss": [*here, *offered], "remove": [*here, *record["on"]]}.get(cmd, kits)
+    unknown = [n for n in names if n not in known]
     if unknown:
-        sys.exit(f"unknown kit: {', '.join(unknown)}. Known: {', '.join(kits)}")
-    fixed = [n for n in names if n in always and not (cmd == "remove" and n in record["on"])]
+        sys.exit(f"unknown kit: {', '.join(unknown)}. Known: {', '.join(known)}")
+    fixed = [n for n in names if n in always and cmd != "share" and not (cmd == "remove" and n in record["on"])]
     if fixed:
         sys.exit(f"On in every project, because of a global kit: {', '.join(fixed)}. Nothing was changed. "
                  f"To change that, edit {CATALOG} and run `{SCRIPT} sync`.")
     if cmd == "list":
-        for name, kit in kits.items():
+        for name, kit in here.items():
             needs = f" (also turns on {', '.join(kit['needs'])})" if kit.get("needs") else ""
             print(f"{'+' if name in always else '*' if name in active else ' '} {name:13} {kit['about']}{needs}")
         print("\n* = on in", root)
         if always:
             print("+ = on in every project")
+        offers = team_offers(kits, root, team, record)
+        if offers:
+            print(f"In this repo's {TEAM}, and not fully on here: {some(offers)}")
     elif cmd == "detect":
         for name, why in detect(checkout, kits).items():
             print(f"{name:13} {why}{'  (on)' if name in active else ''}")
         print("Never detected, choose by task:", ", ".join(k for k, v in kits.items() if not v.get("detect") and k not in always))
-    elif cmd == "dismiss" or cmd in ("add", "remove") and names:
+    elif cmd == "dismiss" or cmd in ("add", "remove", "share") and names:
         if root in (HOME, CONFIG):
             sys.exit(f"{root} is your global setup, not a project. Run this inside a project.")
-        with CATALOG.open() as lock:  # one change at a time, across sessions
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if cmd == "dismiss":
+        with locked():
+            if cmd == "share":
+                share(checkout, kits, names)
+            elif cmd == "dismiss":
+                refuse_links(root, RECORD)
                 record = load_record(root)
                 record["dismissed"] = sorted(set(record["dismissed"]) | set(names or ["*"]))
-                keep_out_of_git(root)
+                for warning in keep_out_of_git(root):
+                    print(warning)
                 save_record(root, record)
                 print(f"{root}: will not suggest {', '.join(names) or 'any kit'}")
             else:
-                change(root, kits, names, cmd == "add")
+                repo_names = [n[len(REPO):] for n in names if n.startswith(REPO)]
+                if cmd == "add" and repo_names:
+                    record_to_change(root)
+                    accept(root, kits, team, repo_names)
+                change(root, project_kits(kits, root), names, cmd == "add")
+                if cmd == "add":
+                    print_installs(kits, team, *sources, repo_names)
+                else:
+                    forget(root)
     elif cmd == "held":
         ids = load(CONNECTOR_IDS)
-        print(json.dumps({name: ids.get(name) for name in sorted(connectors(kits, kits) - connectors(kits, active))}))
+        print(json.dumps({name: ids.get(name) for name in sorted(connectors(kits, kits) - connectors(here, active))}))
     elif cmd == "hook":
         # Headless runs (claude -p, Agent SDK) have nobody to answer the offer.
         if root in (HOME, CONFIG) or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
             return
         if "*" in record["dismissed"]:
             return
-        detected = {k: v for k, v in detect(checkout, kits).items() if k not in always}
-        if kits and not detected and active == always and git(checkout, "rev-parse", "HEAD"):
+        offers = team_offers(kits, root, team, record)
+        if offers:
+            print(f"This repo's {TEAM} has kits for the people who work in it: {some(offers)}. A kit is a group of "
+                  "skills and plugins. Some of what is in these is off here. In your first reply, offer in one line to turn "
+                  "them on for this project only. If the user agrees, load the project-kits skill and follow \"Use or "
+                  f"share a repo's kits\". If they say no, run `{SCRIPT} dismiss <kit>`. No answer is not a no.")
+        skip = always | {name[len(REPO):] for name in offers}  # one offer is enough if the user has a kit with the same name
+        detected = {k: v for k, v in detect(checkout, kits).items() if k not in skip}
+        if kits and not offers and not detected and active == always and git(checkout, "rev-parse", "HEAD"):
             print("No kit matches this project. A kit is a group of skills, plugins and MCP servers that the user keeps off "
                   "globally. If this project uses a specialist stack, tool or file format (a game engine, a CAD or PCB tool, "
                   "a data pipeline), end the reply that finishes your first task with one line: name it, and offer to look "
                   "for skills that fit and make a kit from them. If the user agrees, load the project-kits skill. If they "
                   f"say no, run `{SCRIPT} dismiss`. For a general-purpose project, do not mention kits.")
         hits = {k: v for k, v in detected.items() if k not in active and k not in record["dismissed"]}
-        needed = with_needs(kits, [n for k in hits for n in kits[k].get("needs", [])])
-        hits = {k: v for k, v in hits.items() if k not in needed}
+        hits = {k: hits[k] for k in leading(kits, list(hits))}
         if hits:
             found = ", ".join(f"{k} (found {v})" for k, v in hits.items())
             print(f"Kits that match this project but are off: {found}. A kit is a group of skills, plugins and MCP servers "
