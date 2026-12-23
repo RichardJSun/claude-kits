@@ -212,8 +212,10 @@ def change(root, kits, names, turn_on):
     changed = set(names) & set(kits)
     if items(changed, "plugins"):
         print("Plugins: run /reload-plugins. If a plugin's MCP server is still missing, start a new session.")
-    if to_add or to_remove:
-        print(f"MCP servers ({', '.join(sorted(to_add | to_remove))}): start a new session.")
+    if to_add:
+        print(f"MCP servers ({', '.join(sorted(to_add))}): run /reload-plugins. If one is still missing, start a new session.")
+    if to_remove:
+        print(f"MCP servers turned off ({', '.join(sorted(to_remove))}): they keep running in open sessions. Start a new session.")
     if items(changed, "skills"):
         print("Personal skills: no reload needed.")
 

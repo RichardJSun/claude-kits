@@ -16,7 +16,7 @@ Install a skill with `npx skills@latest add <source> --skill <name> -g`.
 | `swiftui-expert-skill` | `AvdLee/SwiftUI-Agent-Skill` |
 | `vercel-react-best-practices`, `vercel-composition-patterns`, `vercel-react-native-skills` | `vercel-labs/agent-skills` |
 
-`emilkowalski/skills` also has a skill named `apple-design`, which is about motion on the web. Both install to the same folder, so you can have only one of them.
+`emilkowalski/skills` also has a skill named `apple-design`, which is about motion on the web. Both install to the same folder. To have both, wrap one of them as a plugin, as ["Skills with the same name"](../README.md#skills-with-the-same-name) explains.
 
 ## Plugins
 

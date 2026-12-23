@@ -269,6 +269,11 @@ class Kits(unittest.TestCase):
             self.assertIn("tracked by git", self.run_kits("add", "ios").stdout)
         self.assertNotIn("settings.local", (self.p / ".git/info/exclude").read_text())
 
+    def test_changes_print_the_lines_that_the_mod_looks_for(self):
+        self.assertRegex(self.run_kits("add", "ios").stdout, r"(?m)^Plugins: run /reload-plugins")
+        self.assertRegex(self.run_kits("add", "rev").stdout, r"(?m)^MCP servers \(ida\): run /reload-plugins")
+        self.assertIn("MCP servers turned off (ida): they keep running", self.run_kits("remove", "rev").stdout)
+
     # --- projects that other people wrote
     def test_launcher_does_not_run_the_projects_python(self):
         venv = self.p / ".venv/bin"; venv.mkdir(parents=True)

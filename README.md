@@ -17,7 +17,7 @@ You need [uv](https://docs.astral.sh/uv/), which runs the `kits` command, git 2.
 /plugin install kits@claude-kits
 ```
 
-The plugin has three parts: a `kits` command, a `project-kits` skill that teaches Claude to use it, and a hook that checks at the start of each session whether a kit matches.
+The plugin has four parts: a `kits` command, a `project-kits` skill that teaches Claude to use it, a hook that checks at the start of each session whether a kit matches, and a [mod](https://code.claude.com/docs/en/plugins/mods/overview) that loads the new plugins and MCP servers after Claude changes a kit.
 
 Start a new session and ask Claude: "Load the project-kits skill and sort my setup into kits."
 
@@ -114,6 +114,40 @@ Add the skill to a kit in `kits.json`:
 
 Then run `kits sync`, and `kits add pcb` in the projects that need it. Claude asks before it opens a file outside the project. To stop the question, add `Read(~/Reference/pcb/**)` to `permissions.allow` in `~/.claude/settings.json`.
 
+## Skills with the same name
+
+Two skills with the same name cannot both be in `~/.claude/skills`. To have both, wrap one as a plugin. Claude Code puts the plugin's name in front of its skills, so they no longer clash.
+
+For example, two repos publish a skill called `apple-design`. To wrap the one from `emilkowalski/skills`, make a folder for your own marketplace, such as `~/.config/my-marketplace`, and create `.claude-plugin/marketplace.json` in it:
+
+```json
+{
+  "name": "my-marketplace",
+  "owner": { "name": "me" },
+  "plugins": [
+    {
+      "name": "apple-motion",
+      "description": "apple-design from emilkowalski/skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/emilkowalski/skills",
+        "path": "skills/apple-design"
+      },
+      "skills": ["."]
+    }
+  ]
+}
+```
+
+`path` is the folder that holds `SKILL.md`. If that is the top folder of the repo, use `"source": { "source": "github", "repo": "<owner>/<repo>" }`. Then install it:
+
+```
+/plugin marketplace add ~/.config/my-marketplace
+/plugin install apple-motion@my-marketplace
+```
+
+The skill is now `apple-motion:apple-design`. In a kit, list `apple-motion@my-marketplace` under `plugins`.
+
 ## Files it changes
 
 `sync` edits `~/.claude/settings.json`. It sets plugins to `false` in `enabledPlugins` and skills to `user-invocable-only` in `skillOverrides`, so you can still type `/name` for a skill that is off.
@@ -131,7 +165,8 @@ In a git worktree, the kits apply to the main checkout and all its worktrees.
 ## Limits
 
 - Detection looks three folders deep and at no more than 5,000 files and folders. Outside a git repo it looks only at the top folder.
-- Skills change at once. Plugins need `/reload-plugins`, and MCP servers need a new session. `add` tells you which applies.
+- Skills change at once. Plugins and added MCP servers change when Claude's reply ends, because the mod then runs `/reload-plugins`. In a long conversation, Claude Code can ask you to confirm the reload with `--force`. If you run `kits` yourself, or your organization blocks mods, run `/reload-plugins` yourself.
+- An MCP server that you turn off keeps running in open sessions. Start a new session to stop it.
 - `claude -p` and Agent SDK sessions use the kits that are on, but get no offer, because nobody is there to answer.
 - Skills and plugins that you install later are on everywhere until you add them to a kit and run `kits sync`. For an MCP server, follow the steps in "Write a kit".
 
@@ -145,7 +180,8 @@ In a git worktree, the kits apply to the main checkout and all its worktrees.
 ## Tests
 
 ```
-./test_kits
+./test_kits.py
+claude plugin test .
 ```
 
-The tests use a temporary home folder and a fake `claude` command, so they do not touch your setup.
+The first command tests `kits`, and the second tests the mod. The tests use a temporary home folder and a fake `claude` command, so they do not touch your setup.
