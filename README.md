@@ -39,7 +39,7 @@ Tell Claude what you want, for example "turn on the web kit", and it runs these 
 | `kits add web` | Turns a kit on for this project |
 | `kits remove web` | Turns it off and restores the settings that this project had before |
 | `kits dismiss web` | Stops the offer for this project; without a kit name, stops every offer in this project |
-| `kits sync` | Applies your changes to `~/.claude/kits/kits.json`. It switches what is in a kit off, except in projects that have the kit on, and switches what is in a [global kit](#global-kits) on. It also switches off what is in a repo kit, except the items that were on everywhere before you turned that kit on. |
+| `kits sync` | Applies your changes to `~/.claude/kits/kits.json`. It switches what is in a kit off, except in projects that have the kit on, and switches what is in a [global kit](#global-kits) on. If you turned on a repo kit in one project, `sync` switches its items off in your other projects, except the items that were on everywhere before. |
 | `kits share web` | Offers your kit to everyone who works in this repo, as a repo kit |
 | `kits add repo:web` | Turns on a repo kit for this project |
 
@@ -61,7 +61,7 @@ To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits
 
 ## Write a kit
 
-Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. In the example below, `web` builds on `ui-web`, which builds on `ui-base`. The [example catalog](examples/README.md) has more kits and says where to get what they name.
+Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. In the example below, `web` builds on `ui-web`, which builds on `ui-base`. The [example catalog](examples/README.md) has more kits and says where to get the skills and plugins in them.
 
 ```json
 {
@@ -100,17 +100,19 @@ Claude writes `~/.claude/kits/kits.json` during setup, and you can edit it. In t
 | `mcp` | Names of MCP servers and claude.ai connectors, as `/mcp` shows them, such as `blender` or `claude.ai Gmail` |
 | `rules` | Names of rule files, without `.md`, as [Rules](#rules) explains |
 
-Run `kits sync` after a change. It also updates the projects that have the kit on. It finds them in the list of projects that Claude Code keeps, so if you moved a project, open it in Claude Code first. If you changed or deleted something that a kit added to a project, `sync` leaves it that way. To get it back, run `kits add` with the kit's name in that project.
+Run `kits sync` after a change. The items in a kit that is not global are then off in every project that does not have the kit on. `sync` also updates the projects that do. It finds them in the list of projects that Claude Code keeps, so if you moved a project, open it in Claude Code first. If you changed or deleted something that a kit added to a project, `sync` leaves it that way. To get it back, run `kits add` with the kit's name in that project.
 
 To turn an item back on everywhere, move it to a global kit and run `kits sync`. If you only take a skill, plugin, MCP server or rule out of `kits.json`, it stays off, because `sync` changes only what is in a kit. A connector is different. It is on everywhere when no kit lists it.
 
-When you put an MCP server in a kit that is not global, `kits sync` moves its definition out of your user settings (`~/.claude.json`) and into `~/.claude/kits/mcp.json`. Turning the kit on adds the server to that project, and turning it off removes it, even if you edited it there. In worktrees of a bare repo or a submodule, an edited server stays on. See [Which folders a kit covers](#which-folders-a-kit-covers). If `mcp.json` already has a different definition for that name, `sync` leaves the server where it is and tells you. Delete the definition that you do not want, and run `kits sync` again. If you change a definition in `mcp.json` later, `kits sync` updates the projects that have the kit on.
+When you put an MCP server in a kit that is not global, `kits sync` moves its definition out of your user settings (`~/.claude.json`) and into `~/.claude/kits/mcp.json`. `kits add` adds the server to a project, and `kits remove` takes it away, even if you edited it there. In [worktrees that share MCP servers](#worktrees-that-share-mcp-servers), a server that you edited stays on. If `mcp.json` already has a different definition for that name, `sync` leaves the server where it is and tells you. Delete the definition that you do not want, and run `kits sync` again. If you change a definition in `mcp.json` later, `kits sync` updates the projects that have the kit on.
 
-To put a server in a kit without installing it first, write its definition in `mcp.json` yourself. A definition can contain API keys, so make the file private with `chmod 600 ~/.claude/kits/mcp.json`.
+To put a server in a kit without installing it first, write its definition in `mcp.json` yourself:
 
 ```json
 { "blender": { "type": "stdio", "command": "blender-mcp" } }
 ```
+
+A definition can contain API keys, so make the file private with `chmod 600 ~/.claude/kits/mcp.json`.
 
 ## Global kits
 
@@ -167,27 +169,28 @@ To turn the kit off later, run `kits remove repo:web`. What you installed for it
 | --- | --- |
 | A git repo | The whole repo, from whichever folder in it you start Claude. The packages of a monorepo cannot have different kits. |
 | A git worktree | The main checkout and all its worktrees |
-| A git worktree of a bare repo | That worktree only. It shares its MCP servers with the other worktrees, as explained below the table. |
+| A git worktree of a bare repo | That worktree only, but it [shares its MCP servers](#worktrees-that-share-mcp-servers) with the other worktrees |
 | A git submodule | The submodule only. A kit in the parent repo does not cover its submodules. If you make a git worktree from a submodule, turn the kit on in that worktree too. |
 | A folder without git | That folder only, not the folders in it, because without git, Claude Code reads a project's local settings only from the folder that you start it in. To cover the folders in it too, run `git init` in that folder. |
+| Your home folder | Only [global kits](#global-kits) can be on there. |
 
-Worktrees of a bare repo, and worktrees made from a submodule, share their MCP servers:
+### Worktrees that share MCP servers
 
-- Claude Code keeps one list of servers for all worktrees of the same bare repo or submodule. A server that a kit turns on in one worktree is on in the others too. For a bare repo, the bare repo's own folder uses that list too. For a submodule, the submodule's own folder has a separate list.
+This is only for worktrees of a bare repo and worktrees made from a submodule. Claude Code keeps one list of MCP servers for all worktrees of the same bare repo or submodule, so a server that a kit turns on in one worktree is on in the others too.
+
 - `kits remove` turns the server off once no kit in any of these worktrees needs it. If one does, `kits remove` names that worktree.
-- If you move a worktree with `git worktree move`, it keeps its servers. If you move it in another way, the servers are off there, because Claude Code then gives the worktree a separate, empty list. To turn them on again, run `kits add` in the worktree with a kit that is already on. `kits sync` does it too, once you have opened Claude Code in the worktree.
+- `kits` leaves a server on if you added or changed it yourself. `kits remove` then prints a `claude mcp remove` command, which turns the server off for all of these worktrees.
+- The bare repo's own folder uses the shared list too. The submodule's own folder does not.
 - After you delete a worktree with `git worktree remove`, run `kits sync` in any folder. It turns off the servers that only that worktree needed.
-- If you deleted the folder in another way, `kits` cannot tell whether it is gone, moved or on a disconnected disk, so it leaves the servers on. To tell git that it is gone:
-  1. Run `git worktree prune --dry-run --verbose` in the repo. It lists the worktrees that git would drop, which can include ones that you moved or that are on a disconnected disk.
-  2. If the list has a worktree that you still use, do not go on. Connect its disk, or run `git worktree repair` in the folder that you moved it to, and check the list again.
-  3. Run `git worktree prune`, and then `kits sync`.
-- In these worktrees, `kits` leaves a server on if you added or changed it yourself. `kits remove` then prints a `claude mcp remove` command, which turns the server off for all of these worktrees.
+- If you move a worktree with `git worktree move`, it keeps its servers. If you move it in another way, Claude Code gives it a separate, empty list. To get its servers back, run `kits add <kit>` there again for one of the kits that are on. This adds the servers of all of them.
 
-### Update from version 0.4.3 or older
+If you deleted a worktree's folder in another way, `kits` leaves its servers on, because the folder could also have moved, or be on a disconnected disk. To turn them off:
 
-This is only for worktrees of a bare repo or a submodule. Up to version 0.4.3, `kits` could record a server that you had added yourself as its own. Newer versions do not trust those records, so they leave these servers on. The first `kits sync` prints the `claude mcp remove` command for each of them.
+1. Run `git worktree prune --dry-run --verbose` in the repo. It lists the worktrees that git cannot find and would drop.
+2. If the list has a worktree that you still use, do not go on. Connect its disk, or run `git worktree repair` in the folder that you moved it to, and check the list again.
+3. Run `git worktree prune`, and then `kits sync`. This turns off the servers that no other worktree needs.
 
-If you deleted a worktree before that first `kits sync`, or moved it without `git worktree move`, no command is printed for its servers. To find them, run `claude mcp list` in another worktree of the repo. To remove one, run `claude mcp remove <name> --scope local` there.
+If you update from version 0.4.3 or older, servers that `kits` added in these worktrees before the update stay on, because the old records can also name servers that you added yourself. The first `kits sync` after the update prints a `claude mcp remove` command for each one. It prints none for a worktree that you deleted, or moved without `git worktree move`, before that. To find those servers, run `claude mcp list` in another worktree of the repo. To remove one, run `claude mcp remove <name> --scope local` there.
 
 ## Update skills and plugins
 
@@ -334,20 +337,20 @@ A plugin's skills turn on and off together. If you need only a few of them, wrap
 - `~/.claude.json` holds the project's MCP servers. `kits` changes it through `claude mcp`.
 - `~/.claude/kits/repos.json` holds the copies of the repo kits that you turned on.
 - `~/.claude/kits/shared.json` records the MCP servers that `kits` added in worktrees of a bare repo or a submodule, and which worktrees need them. `sync` changes it too.
-- An empty file named `kits` in the git folder marks each of those worktrees, for example `site.git/worktrees/main/kits`. Git deletes the file together with the worktree. When it is missing, `kits` knows that the worktree is gone.
-- After the last worktree of a submodule is gone, `sync` makes an empty worktree, turns the servers off in it, and deletes it again. Claude Code can turn them off only from a worktree. If `kits` is stopped at that moment, a worktree whose name starts with `kits-tmp-` can stay in `git worktree list`. To delete it, run `git worktree remove --force` with its path.
+- An empty file named `kits` in the git folder marks each of those worktrees, for example `site.git/worktrees/main/kits`. `git worktree remove` and `git worktree prune` delete the file, and that is how `kits` notices that the worktree is gone.
+- To turn off the servers of a submodule's last worktree after you deleted it, `sync` needs an empty worktree for a moment. If `sync` is stopped then, `git worktree list` can show a worktree whose name starts with `kits-tmp-`. To delete it, run `git worktree remove --force` with its path.
 
 `settings.local.json` and `kits.local.json` stay out of git through `.git/info/exclude`. If your project already tracks `settings.local.json`, `add` still works, but the change shows up in `git status` and you should not commit it.
 
 `kits share` writes `.claude/kits.json`, which is meant to be committed.
 
-`kits` does not use a symbolic link that leads from these project files to a place outside the project. If `.claude` is such a link, you cannot turn kits on there.
+`kits` does not use a symbolic link that leads from the project's `.claude` folder, or from one of these files in it, to a place outside the project. If `.claude` is such a link, you cannot turn kits on there.
 
 ## Limits
 
 - To find the kits that match a project, `kits` searches three folders deep, and no more than 5,000 files and folders. Outside a git repo, it searches only the top folder. If a matching file is further away, Claude does not offer the kit, but you can turn it on yourself. The search includes submodules, so a file in a submodule can make Claude offer a kit for the parent repo. For a [`detect` entry](#write-a-kit) with a regex, `kits` reads the first million characters of a file.
 - `claude -p` and Agent SDK sessions use the kits that are on, but Claude does not offer kits there, because nobody is there to answer. If a scheduled job needs a skill, plugin or connector that is in a kit, turn the kit on in the folder where the job runs. If the job runs in your home folder, put the item in a [global kit](#global-kits), because no other kit can be on there.
-- Skills, plugins, MCP servers and rules that you add later are on everywhere until you add them to a kit that is not global and run `kits sync`.
+- Skills, plugins, MCP servers and rules that you install after the setup are on everywhere until you add them to a kit that is not global and run `kits sync`.
 - The plugin's [mod](#install) keeps the connectors in your kits off and loads the rules in kits. If your organization blocks mods, all connectors are on and the rules in kits do not load. The same happens if `kits` fails when a session starts, for example because uv is missing, and Claude Code then shows a message.
 - In the desktop app, keeping connectors off works on macOS only.
 

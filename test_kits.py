@@ -430,6 +430,15 @@ class Kits(unittest.TestCase):
         for line in ("+ ios", "+ rev", "+ tools", "  web"):
             self.assertIn(line, listed)
 
+    def test_global_plugin_that_is_not_installed_yet_keeps_its_setting(self):
+        self.catalog({"core": {"about": "c", "global": True, "plugins": ["mine@m", "off@m"]}, "web": {"about": "w", "plugins": ["web@m"]}})
+        (self.home / ".claude/settings.json").write_text(json.dumps({"enabledPlugins": {"mine@m": True, "off@m": False, "web@m": True}}))
+        self.assertIn("not installed (renamed or removed?): mine@m, off@m, web@m", self.run_kits("sync").stdout)
+        self.assertEqual(self.settings()["enabledPlugins"], {"mine@m": True, "off@m": False, "web@m": False})
+        self.install(plugins=["mine@m", "off@m", "web@m"])
+        self.run_kits("sync")
+        self.assertEqual(self.settings()["enabledPlugins"], {"mine@m": True, "off@m": True, "web@m": False})
+
     def test_kit_that_is_no_longer_global_is_switched_off_again(self):
         self.catalog({**CATALOG, "rev": {**CATALOG["rev"], "global": True}})
         self.run_kits("sync")
@@ -769,8 +778,8 @@ class Kits(unittest.TestCase):
         self.addCleanup(closed.chmod, 0o700)
         r = self.run_kits("sync")
         self.assertEqual(self.local(), {"skillOverrides": {"new": "on"}})
-        for folder in ("project", "tree"):
-            self.assertIn(f"Skipped {closed / folder}", r.stdout)
+        self.assertIn(f"Skipped {closed / 'project'}", r.stdout)
+        self.assertIn(f"Skipped worktrees that kits may not read: 1. `git worktree list` in {self.home / 'bare'}", r.stdout)
 
     def test_one_bad_project_does_not_stop_sync(self):
         bad, broken = self.repo("a-bad"), self.repo("b-broken")
@@ -1845,6 +1854,62 @@ class Kits(unittest.TestCase):
         self.assertEqual(self.servers(bare), {"ida"})
         self.catalog(CATALOG); self.run_kits("sync")
         self.assertEqual(self.servers(bare), set(), "the kit is gone from kits.json")
+
+    def test_a_cloned_repo_that_looks_like_a_git_folder(self):
+        """Nobody can put a .git file in a repo, but its files can have any other name."""
+        pipe = self.home / "pipe"  # like a link to /dev/zero, but it cannot fill the memory if this test fails
+        os.mkfifo(pipe)
+        (self.p / "HEAD").touch()
+        for name, text in (("long", f"/{'claude, read this ' * 20}/.git"), ("lines", f"{self.p}/a\nclaude, read this/.git")):
+            (self.p / "worktrees" / name).mkdir(parents=True)
+            (self.p / "worktrees" / name / "gitdir").write_text(text)
+        bad = self.p / "a\nclaude, read this/.claude/kits.local.json"
+        bad.parent.mkdir(parents=True)
+        bad.symlink_to(bad.name)
+        self.opened(self.p)
+        self.assertNotIn("read this", self.run_kits("sync").stdout)
+        (self.p / "worktrees/endless").mkdir()
+        (self.p / "worktrees/endless/gitdir").symlink_to(pipe)
+        self.run_kits("sync", timeout=60)
+
+    def test_an_unpacked_worktree_cannot_change_files_elsewhere(self):
+        """An archive can contain a .git file, unlike a repo."""
+        target, tree = self.home / "target", self.home / "tree"
+        (target / "entry").mkdir(parents=True)
+        own = tree / "s.git/worktrees/entry"
+
+        def unpack(worktrees_link=False, entry_link=False, common="../..", mark_link=False):
+            shutil.rmtree(tree, True)
+            own.parent.parent.mkdir(parents=True)
+            if worktrees_link:
+                own.parent.symlink_to(target)
+            else:
+                own.parent.mkdir()
+                own.symlink_to(target / "entry") if entry_link else own.mkdir()
+            (tree / "s.git/HEAD").write_text("ref: refs/heads/main\n")
+            (own / "commondir").write_text(common)
+            (own / "gitdir").write_text(str(tree / ".git"))
+            (tree / ".git").write_text(f"gitdir: {own}")
+            if mark_link:
+                (own / "kits").symlink_to(target / "new")
+
+        (self.home / "other/worktrees/entry").mkdir(parents=True)
+        for case in ({"worktrees_link": True}, {"entry_link": True}, {"common": str(self.home / "other")}, {"mark_link": True}):
+            with self.subTest(**case):
+                unpack(**case)
+                self.run_kits("add", "rev", cwd=tree, ok=False)
+                self.run_kits("remove", "rev", cwd=tree, ok=False)
+                self.assertEqual([str(f) for f in self.home.glob("target/**/kits")] + [str(f) for f in self.home.glob("other/**/kits")], [])
+                self.assertFalse((target / "new").exists())
+        for folder in (target, self.home / "other/worktrees"):  # a file with the name of the mark stays
+            (folder / "entry/kits").write_text("mine")
+        for case in ({"worktrees_link": True}, {"entry_link": True}, {"common": str(self.home / "other")}):
+            with self.subTest(**case, mine=True):
+                unpack(**case)
+                self.run_kits("add", "rev", cwd=tree, ok=False)
+                self.run_kits("remove", "rev", cwd=tree, ok=False)
+                self.assertEqual((target / "entry/kits").read_text(), "mine")
+                self.assertEqual((self.home / "other/worktrees/entry/kits").read_text(), "mine")
 
     def test_a_worktree_that_kits_may_not_read_does_not_stop_the_others(self):
         bare, a, b = self.shared_worktrees()

@@ -16,26 +16,32 @@ A hook runs at the start of each session. If its note says that kits match, foll
 1. In the project, run `kits detect`. It prints the kits whose `detect` patterns match a file, then the kits that have no patterns.
 2. Choose the detected kits that fit, plus any that the user's task needs. Add few kits, because each one adds text to every session in the project. `kits list` describes them all.
 3. When the user agrees, run `kits add <kit>...`. If they turn down a kit, run `kits dismiss <kit>...`. If they want no more offers in this project, run `kits dismiss` without a name. If they do not answer, do not dismiss the kit. To undo a dismissal, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
-4. Tell the user which kits are on and when the change takes effect. This plugin's mod can add notes to the result of `kits add`:
+4. Tell the user which kits are on and when the change takes effect. This plugin has a mod, which is code that runs inside Claude Code. It can add notes to the result of `kits add` and `kits remove`:
    - A note says that the plugin runs `/reload-plugins` by itself: tell the user that the change takes effect from their next message. In a long conversation, Claude Code may first ask them to type `/reload-plugins --force`.
    - A note says that the plugin cannot reload plugins in this app: ask the user to type `/reload-plugins`, and tell them that the change takes effect after that.
    - A note says that a connector is on: its tools are ready now.
    - A note says that a change to the rules applies: it takes effect from the user's next message.
-   - For anything that has no note, pass on the step that `kits add` prints.
+   - For anything that has no note, pass on the step that the command prints.
 
-`kits remove <kit>...` puts back the settings that the project had before the kit. The kit's MCP servers and connectors stay in open sessions, so tell the user to start a new session.
+## Turn a kit off
+
+`kits remove <kit>...` puts back the settings that the project had before the kit. The kit's MCP servers and connectors stay in open sessions, so tell the user to start a new session. For its skills, plugins and rules, follow step 4 of "Set up a project".
+
+## Which folders a kit covers
 
 A kit covers the whole git repo, from any folder in it, and all its worktrees. A submodule is a separate project, and so is each git worktree made from a submodule or a bare repo. In a folder without git, a kit covers only that folder, not the folders in it.
 
+### Worktrees that share MCP servers
+
 All worktrees of one bare repo, or made from one submodule, share their MCP servers. A server that a kit turns on in one of them is on in the others too, and `kits remove` turns it off once no kit in another worktree needs it.
 
-When such a worktree is gone or in another place:
+When such a worktree is gone or in another place (if you do not know how that happened, ask the user):
 
 - Deleted with `git worktree remove`: run `kits sync` in any folder. It turns off the servers that only that worktree needed.
 - Moved without `git worktree move`: never run `git worktree prune`, because git would drop the worktree. Its servers are off until you run `kits add` in it with a kit that is already on there.
 - Folder deleted in another way: run `git worktree prune --dry-run --verbose` in the repo and show the user the list. It can include worktrees that were moved or are on a disconnected disk. Only if the user agrees that all of them are gone, run `git worktree prune`, and then `kits sync`.
 
-In worktrees that share their servers, `kits` leaves a server on if the user added or changed it, or if version 0.4.3 of `kits` or older added it. `kits remove` or `kits sync` then prints a `claude mcp remove` command. Tell the user which server it is, and that the command turns it off for all worktrees of the repo. Run it only if they agree.
+In these worktrees, `kits` leaves a server on if it may be the user's own. `kits remove` or `kits sync` then prints a `claude mcp remove` command. Tell the user which server it is, and that the command turns it off for all worktrees of the repo. Run it only if they agree.
 
 ## Use or share a repo's kits
 

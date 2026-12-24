@@ -17,7 +17,7 @@ kits held              claude.ai connectors that are in a kit but off here, as J
 kits rules             the rules of the kits that are on here, as JSON for the mod
 kits hook              SessionStart hook: suggest kits that match and are not on, or a new kit if none match
 """
-import contextlib, fcntl, fnmatch, hashlib, json, os, re, secrets, shlex, shutil, subprocess, sys, tempfile, unicodedata
+import contextlib, errno, fcntl, fnmatch, hashlib, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, tempfile, unicodedata
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("kits")
@@ -76,6 +76,7 @@ SUPPLIED = ("@synced", "@inline", "@builtin")
 SKIP = {"node_modules", "Pods", "DerivedData", "build", "dist", "target", "vendor", "venv", "Carthage"}
 MAX_DEPTH, MAX_ENTRIES = 3, 5000
 MAX_SHIPPED = 100_000  # bytes. `kits` ignores a larger file from a repo.
+MAX_PATH = 5000  # letters
 
 
 class BadFile(Exception):
@@ -308,17 +309,40 @@ def composed(path):
     return one if os.path.exists(one) and os.path.exists(path) and one.samefile(path) else path
 
 
+def read_path(file):
+    """The line in a file in which git notes a path. The file can come from someone else's repo or archive, so it can also be
+    a link to a device that never ends, or a text for Claude."""
+    problem = "Not a file in which git notes a path"
+    if not stat.S_ISREG(os.stat(file).st_mode):
+        raise OSError(errno.EINVAL, problem, str(file))
+    with open(file, errors="replace") as f:
+        line = f.read(MAX_PATH).strip()
+    if len(line) > MAX_PATH - 100 or re.search(r"[\x00-\x1f\x7f]", line):
+        raise OSError(errno.EINVAL, problem, str(file))
+    return line
+
+
 def git_files(tree):
     """For a git worktree: its folder in the git folder, the git folder, and the place that git has noted for the worktree's
     .git file. git would follow links in these paths, and Claude Code does not. None for any other folder."""
     link = tree / ".git"
     if not os.path.isfile(link):
         return None
-    own = tree / link.read_text(errors="replace").strip()[len("gitdir: "):]
+    own = Path(os.path.normpath(tree / read_path(link)[len("gitdir: "):]))
     if not os.path.isfile(own / "commondir"):
         return None
-    common, noted = (Path(os.path.normpath(own / (own / name).read_text(errors="replace").strip())) for name in ("commondir", "gitdir"))
+    common, noted = (Path(os.path.normpath(own / read_path(own / name))) for name in ("commondir", "gitdir"))
+    if own.parent != common / "worktrees":  # git never does this
+        return None
+    refuse_linked_worktrees(common, own)
     return own, common, noted
+
+
+def refuse_linked_worktrees(folder, *entries):
+    """git makes real folders here. A link in someone else's archive would make us change files in another place."""
+    for path in (folder / "worktrees", *entries):
+        if path.is_symlink():
+            raise BadFile(f"{path} is a symbolic link, so this would change files in another place. Use a real folder.")
 
 
 def shared_entry(root):
@@ -358,8 +382,8 @@ def worktrees(folder):
     out = {}
     with contextlib.suppress(OSError):
         for own in sorted((folder / "worktrees").iterdir()):
-            with contextlib.suppress(OSError, UnicodeDecodeError):
-                out[own.name] = Path(os.path.normpath(own / (own / "gitdir").read_text().strip())).parent
+            with contextlib.suppress(OSError):
+                out[own.name] = Path(os.path.normpath(own / read_path(own / "gitdir"))).parent
     return out
 
 
@@ -383,7 +407,7 @@ def from_shared_list(tree, record):
 def is_deleted(folder, user):
     """Whether git deleted this worktree. A worktree or repo that we cannot reach still exists."""
     try:
-        return bool(user) and not (folder / "worktrees" / user / USER_MARK).stat()
+        return bool(user) and not (folder / "worktrees" / user / USER_MARK).lstat()
     except FileNotFoundError:
         return os.path.isfile(folder / "HEAD")
     except OSError:
@@ -490,7 +514,7 @@ class SharedServers:
 
 def is_marked(mark):
     try:
-        return bool(mark.stat())
+        return bool(mark.lstat())  # `touch` would follow a link
     except FileNotFoundError:
         return False
 
@@ -501,7 +525,7 @@ def folder_that_shares(folder):
     used, that is an empty one that is deleted right after. It is made by hand, because `git worktree add` runs hooks, and
     fails in a repo without commits and in the git folder of a deleted submodule."""
     for tree in [folder, *worktrees(folder).values()]:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, BadFile):
             entry = shared_entry(tree)
             if entry and entry[0] == folder and os.access(tree, os.R_OK | os.X_OK):
                 break
@@ -534,6 +558,7 @@ def delete_temporary(folder):
 
 def clean_folder(folder, definitions, gone=None):
     """Turns off the shared servers that only deleted worktrees needed, or the worktree `gone`."""
+    refuse_linked_worktrees(folder)
     delete_temporary(folder)
     shared = SharedServers(folder, definitions)
     if gone in shared.users:
@@ -578,7 +603,25 @@ def known_folders():
     for folder in map(Path, load(CLAUDE_JSON).get("projects", {})):
         yield folder
         if os.path.isfile(folder / "HEAD"):  # false for a folder that we may not read. Path.is_file stops there.
-            yield from worktrees(folder).values()
+            yield from readable_worktrees(folder)
+
+
+def readable_worktrees(folder):
+    """The worktrees that name this git folder too. A cloned repo can look like a git folder and name any path as its
+    worktree, but it cannot contain a .git file. Claude reads what we print, so that never has such a path in it."""
+    closed = 0
+    for tree in worktrees(folder).values():
+        try:
+            (tree / ".git").stat()
+            found = git_files(tree)
+            if found and found[1].samefile(folder):
+                yield tree
+        except PermissionError:
+            closed += 1
+        except (OSError, BadFile):  # it was deleted or moved, or git did not make it
+            pass
+    if closed:
+        print(f"Skipped worktrees that kits may not read: {closed}. `git worktree list` in {folder} shows all worktrees.")
 
 
 def files(root):
@@ -888,7 +931,11 @@ def sync(kits):
             missing.append(skill)
     for plugin in sorted(listed(kits, kits, "plugins")):
         is_installed = plugin in installed or plugin.endswith(SUPPLIED)
-        plugins[plugin] = is_installed and plugin in listed(kits, stay_on, "plugins")
+        is_on = plugin in listed(kits, stay_on, "plugins")
+        if is_installed or not is_on:
+            plugins[plugin] = is_on
+        else:  # on a new computer, the settings can be there before the plugins
+            plugins.setdefault(plugin, False)
         if not is_installed:
             missing.append(plugin)
 
