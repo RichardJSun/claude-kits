@@ -66,18 +66,24 @@ BLOCKS = {"skillOverrides": ("skills", "on"), "enabledPlugins": ("plugins", True
 SUPPLIED = ("@synced", "@inline", "@builtin")
 SKIP = {"node_modules", "Pods", "DerivedData", "build", "dist", "target", "vendor", "venv", "Carthage"}
 MAX_DEPTH, MAX_ENTRIES = 3, 5000
+MAX_SHIPPED = 100_000  # bytes. `kits` ignores a larger file from a repo.
 
 
 def load(path):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def as_text(data):
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
 def save(path, data, private=False):
+    """Replaces a link with a file. In a project that is right, because a cloned repo chose where the link leads."""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() and not private else 0o600
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name)
     with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        f.write(as_text(data))
     os.chmod(tmp, mode)
     try:
         os.replace(tmp, path)
@@ -86,10 +92,15 @@ def save(path, data, private=False):
         raise
 
 
+def save_own(path, data, private=False):
+    """For the user's own files. If one is a link, for example into a dotfiles repo, the file that it leads to changes."""
+    save(path.resolve(), data, private)
+
+
 def load_shipped(root, name):
     """A file that a cloned repo can contain. Ours are small, and no link leads from them to another project."""
     path = root / name
-    is_ours = path.is_file() and path.resolve().is_relative_to(root) and path.stat().st_size <= 100_000
+    is_ours = path.is_file() and path.resolve().is_relative_to(root) and path.stat().st_size <= MAX_SHIPPED
     return load(path) if is_ours else {}
 
 
@@ -247,12 +258,20 @@ def files(root):
     return out
 
 
+MAX_TEXT = 1_000_000  # letters. A cloned repo can hold a huge file, or a link to a device that never ends.
+
+
 def matches(path, pattern, text):
     if not fnmatch.fnmatch(path.name, pattern):
         return False
+    if not text:
+        return True
     try:
-        return not text or bool(re.search(text, path.read_text(errors="ignore")))
-    except OSError:  # a folder, or a file we may not read
+        if not path.is_file():  # a folder, or a link to a device
+            return False
+        with path.open(errors="ignore") as f:
+            return bool(re.search(text, f.read(MAX_TEXT)))
+    except OSError:  # a file we may not read
         return False
 
 
@@ -351,7 +370,7 @@ def change(root, kits, names, turn_on, repos=None):
             previous[item] = settings.get(block, {}).get(item)
     warnings = keep_out_of_git(root)
     if repos is not None:
-        save(REPOS, repos)
+        save_own(REPOS, repos)
     save_record(root, record)
 
     for block, (key, value) in BLOCKS.items():
@@ -506,12 +525,12 @@ def sync(kits):
     for block in BLOCKS:
         if not settings[block]:
             del settings[block]
-    save(path, settings)
+    save_own(path, settings)
     if connectors(kits, kits):
-        save(CONNECTOR_IDS, {**load(CONNECTOR_IDS), **desktop_connector_ids()})
+        save_own(CONNECTOR_IDS, {**load(CONNECTOR_IDS), **desktop_connector_ids()})
     if to_save:
         # Before the servers leave the user settings below. Private, because definitions can hold keys.
-        save(MCP, definitions, private=True)
+        save_own(MCP, definitions, private=True)
     for server in sorted(to_add):
         mcp(HOME, "add-json", server, json.dumps(definitions[server]), scope="user")
     for server in sorted(to_remove):
@@ -597,6 +616,9 @@ def own_sources():
 
 def share(checkout, kits, names):
     refuse_links(checkout, TEAM)
+    if (checkout / TEAM).is_file() and (checkout / TEAM).stat().st_size > MAX_SHIPPED:
+        sys.exit(f"{checkout / TEAM} is larger than {MAX_SHIPPED:,} bytes, so `kits` does not read it. Nothing was changed. "
+                 "Take some kits out of it first.")
     team, *sources = load_team(checkout)
     own_skills, own_markets = ({name: source for name, source in own.items() if re.fullmatch(SOURCE, source, re.ASCII)}
                                for own in own_sources())  # only sources that other people can install from
@@ -623,6 +645,9 @@ def share(checkout, kits, names):
     data = {"kits": {n: {k: v for k, v in kit.items() if v} for n, kit in team.items()},
             "skills": skills, "marketplaces": markets}
     check_team(data, is_own=True)  # so that a name that `add` would refuse fails here. The repo's own names passed above.
+    if len(as_text(data).encode()) > MAX_SHIPPED:
+        sys.exit(f"With these kits, {checkout / TEAM} would be larger than {MAX_SHIPPED:,} bytes, and `kits` would not read "
+                 "it. Nothing was changed. Share fewer kits.")
     save(checkout / TEAM, data)
     print(f"{checkout / TEAM} now has: {', '.join(team)}. Commit it to share it.")
     if not_shared:
@@ -692,7 +717,7 @@ def forget(root):
     if str(root) in repos:
         repo, on = repos.pop(str(root)), with_needs(project_kits({}, root), load_record(root)["on"])
         kits = {name: kit for name, kit in repo["kits"].items() if REPO + name in on}
-        save(REPOS, {**repos, str(root): {**repo, "kits": kits}} if kits else repos)
+        save_own(REPOS, {**repos, str(root): {**repo, "kits": kits}} if kits else repos)
 
 
 def print_installs(kits, team, skill_sources, market_sources, names):

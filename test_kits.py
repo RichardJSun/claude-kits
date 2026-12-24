@@ -72,9 +72,10 @@ class Kits(unittest.TestCase):
         subprocess.run(["git", "-C", str(p), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *a],
                        check=True, capture_output=True)
 
-    def run_kits(self, *a, cwd=None, ok=True):
+    def run_kits(self, *a, cwd=None, ok=True, timeout=None):
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.home}/bin:{os.environ['PATH']}"}
-        r = subprocess.run([sys.executable, str(SRC), *a], cwd=cwd or self.p, env=env, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, str(SRC), *a], cwd=cwd or self.p, env=env, capture_output=True, text=True,
+                           timeout=timeout)
         if ok:
             self.assertEqual(r.returncode, 0, r.stderr)
         return r
@@ -441,6 +442,22 @@ class Kits(unittest.TestCase):
         self.assertEqual((self.kits / "mcp.json").stat().st_mode & 0o777, 0o600)
         self.run_kits("add", "tools")
         self.assertEqual(self.servers(), {"mine"})
+
+    def test_sync_keeps_the_users_files_that_are_links(self):
+        dotfiles = self.home / "dotfiles"
+        dotfiles.mkdir()
+        links = {self.home / ".claude/settings.json": "../dotfiles/settings.json", self.kits / "mcp.json": "../../dotfiles/mcp.json"}
+        for link, target in links.items():
+            link.rename(dotfiles / link.name)
+            link.symlink_to(target)
+        (self.home / ".claude.json").write_text('{"mcpServers": {"mine": {"command": "m"}}}')
+        self.catalog({"tools": {"about": "t", "skills": ["a"], "mcp": ["mine"]}})
+        self.run_kits("sync")
+        for link, target in links.items():
+            self.assertEqual(os.readlink(link), target)
+        self.assertEqual(json.loads((dotfiles / "settings.json").read_text()), {"skillOverrides": {"a": "user-invocable-only"}})
+        self.assertEqual(json.loads((dotfiles / "mcp.json").read_text()), {"ida": {"command": "ida"}, "mine": {"command": "m"}})
+        self.assertEqual((dotfiles / "mcp.json").stat().st_mode & 0o777, 0o600)
 
     def test_global_server_that_is_only_in_user_scope_is_not_missing(self):
         (self.home / ".claude.json").write_text('{"mcpServers": {"mine": {"command": "m"}}}')
@@ -923,6 +940,20 @@ class Kits(unittest.TestCase):
         self.assertEqual(shared["kits"]["site"], {**self.TEAM["kits"]["site"], "skills": ["react-a", "extra"]})
         self.assertEqual(shared["skills"], {**self.TEAM["skills"], "extra": "acme/more"})
 
+    def test_share_loses_no_kits_when_the_file_is_too_large_to_read(self):
+        f = self.p / ".claude/kits.json"
+        f.parent.mkdir()
+        about, kits, text, more = "é" * 200, {}, "", "{}"
+        while len(more.encode()) <= 100_000:  # the limit is in bytes, and this text has fewer letters
+            text = more
+            kits[f"k{len(kits)}"] = {"about": about}
+            more = json.dumps({"kits": kits, "skills": {}, "marketplaces": {}}, indent=2, ensure_ascii=False) + "\n"
+        self.catalog({"site": {"about": about}})
+        for before, message in ((text, "would be larger than 100,000 bytes"), (more, "is larger than 100,000 bytes")):
+            f.write_text(before)
+            self.assertIn(message, self.run_kits("share", "site", ok=False).stderr)
+            self.assertEqual(f.read_text(), before)
+
     def test_share_refuses_a_name_that_add_would_refuse(self):
         self.catalog({"my kit": {"about": "m"}})
         self.assertNotEqual(self.run_kits("share", "my kit", ok=False).returncode, 0)
@@ -1107,6 +1138,17 @@ class Kits(unittest.TestCase):
         (self.p / "package.json").write_text("react"); (self.p / "package.json").chmod(0)
         (self.p / "Package.swift").touch()
         self.assertIn("ios", self.run_kits("hook").stdout)
+
+    def test_detect_does_not_read_a_file_without_end(self):
+        endless = self.home / "pipe"  # like a link to /dev/zero, but it cannot fill the memory if this test fails
+        os.mkfifo(endless)
+        self.catalog({"pipe": {"about": "p", "detect": ["package.json~react"]}, "late": {"about": "l", "detect": ["late.txt~react"]},
+                      "early": {"about": "e", "detect": ["early.txt~react"]}, "name": {"about": "n", "detect": ["package.json"]}})
+        (self.p / "package.json").symlink_to(endless)
+        (self.p / "late.txt").write_text(" " * 1_000_000 + "react")
+        (self.p / "early.txt").write_text(" " * 999_995 + "react")
+        out = self.run_kits("detect", timeout=60).stdout
+        self.assertEqual([line.split()[0] for line in out.splitlines()[:-1]], ["early", "name"])
 
     def test_add_in_worktree_changes_the_main_checkout(self):
         (self.p / "Package.swift").touch()

@@ -323,7 +323,7 @@ A plugin's skills turn on and off together. If you need only a few of them, wrap
 
 ## Limits
 
-- The search for files that match a kit goes three folders deep and covers no more than 5,000 files and folders. It includes submodules, so Claude can offer a kit in the parent repo that fits only a submodule. Outside a git repo it covers only the top folder.
+- The search for files that match a kit goes three folders deep and covers no more than 5,000 files and folders. It includes submodules, so Claude can offer a kit in the parent repo that fits only a submodule. Outside a git repo it covers only the top folder. A `pattern~regex` entry checks the first million characters of a file.
 - `claude -p` and Agent SDK sessions use the kits that are on, but Claude does not offer kits there, because nobody is there to answer. If a scheduled job needs a skill, plugin or connector that is in a kit, turn the kit on in the folder where the job runs. In your home folder, only global kits are on.
 - Skills, plugins, MCP servers and rules that you add later are on everywhere until you add them to a kit that is not global and run `kits sync`.
 - The mod keeps connectors off and loads the rules in kits. If your organization blocks mods, all connectors are on and the rules in kits do not load. The same happens if `kits` fails when a session starts, for example because uv is missing, and Claude Code then shows a message.
