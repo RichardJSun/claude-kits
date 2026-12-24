@@ -25,7 +25,17 @@ A hook runs at the start of each session. If its note says that kits match, foll
 
 `kits remove <kit>...` puts back the settings that the project had before the kit. The kit's MCP servers and connectors stay in open sessions, so tell the user to start a new session.
 
-A kit covers the whole git repo, from any folder in it, and all its worktrees. A submodule is a separate project, and so is each git worktree made from a submodule. In a folder without git, a kit covers only that folder, not the folders in it.
+A kit covers the whole git repo, from any folder in it, and all its worktrees. A submodule is a separate project, and so is each git worktree made from a submodule or a bare repo. In a folder without git, a kit covers only that folder, not the folders in it.
+
+All worktrees of one bare repo, or made from one submodule, share their MCP servers. A server that a kit turns on in one of them is on in the others too, and `kits remove` turns it off once no kit in another worktree needs it.
+
+When such a worktree is gone or in another place:
+
+- Deleted with `git worktree remove`: run `kits sync` in any folder. It turns off the servers that only that worktree needed.
+- Moved without `git worktree move`: never run `git worktree prune`, because git would drop the worktree. Its servers are off until you run `kits add` in it with a kit that is already on there.
+- Folder deleted in another way: run `git worktree prune --dry-run --verbose` in the repo and show the user the list. It can include worktrees that were moved or are on a disconnected disk. Only if the user agrees that all of them are gone, run `git worktree prune`, and then `kits sync`.
+
+In worktrees that share their servers, `kits` leaves a server on if the user added or changed it, or if version 0.4.3 of `kits` or older added it. `kits remove` or `kits sync` then prints a `claude mcp remove` command. Tell the user which server it is, and that the command turns it off for all worktrees of the repo. Run it only if they agree.
 
 ## Use or share a repo's kits
 

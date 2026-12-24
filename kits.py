@@ -17,7 +17,7 @@ kits held              claude.ai connectors that are in a kit but off here, as J
 kits rules             the rules of the kits that are on here, as JSON for the mod
 kits hook              SessionStart hook: suggest kits that match and are not on, or a new kit if none match
 """
-import contextlib, fcntl, fnmatch, hashlib, json, os, re, secrets, subprocess, sys, tempfile
+import contextlib, fcntl, fnmatch, hashlib, json, os, re, secrets, shlex, shutil, subprocess, sys, tempfile, unicodedata
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("kits")
@@ -52,6 +52,15 @@ TEAM = ".claude/kits.json"
 # counts, not the repo's file, so that a pull cannot turn anything on. `on_everywhere` lists the items that were on in
 # every project before.
 REPOS = CONFIG / "kits/repos.json"
+# The MCP servers that worktrees share, by the git folder that they share them through. No other record counts for these:
+# {git folder: {"servers": {server that kits added: hash of its definition}, "unfinished": {server that kits was adding when
+# it stopped: [hash of each definition that is ours]}, "users": {worktree: [server that its kits need]}}}
+# A worktree is named after its folder in <git folder>/worktrees, which stays the same when it moves. "" is the bare folder.
+SHARED = CONFIG / "kits/shared.json"
+# A file in that folder of a worktree that has kits on. It goes when git deletes the worktree, and not when the worktree is
+# only out of reach. A new worktree with the same name does not have it.
+USER_MARK = "kits"
+TEMPORARY = "kits-tmp-"  # how the name of a worktree starts that kits makes for a moment. See folder_that_shares.
 REPO = "repo:"  # how the names of repo kits start, so that they never mix with the user's own kits
 # What the names and sources in that file may look like. Claude reads kit names before the user agrees to anything, so
 # those are too short for a sentence. It runs commands made from the other names and the sources.
@@ -69,8 +78,54 @@ MAX_DEPTH, MAX_ENTRIES = 3, 5000
 MAX_SHIPPED = 100_000  # bytes. `kits` ignores a larger file from a repo.
 
 
+class BadFile(Exception):
+    """A file that someone wrote by hand has a mistake. The message names the file."""
+
+
+class NoObject(BadFile):
+    """The file is JSON, but not an object."""
+
+
 def load(path):
-    return json.loads(path.read_text()) if path.exists() else {}
+    try:  # Path.exists would be false for a file that we may not read, from Python 3.14 on
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except (ValueError, RecursionError) as error:
+        raise BadFile(f"{path} is not valid JSON: {error}") from None
+    if not isinstance(data, dict):
+        raise NoObject(f"{path} must have its content between {{ and }}")
+    return data
+
+
+def load_objects(path, names=None):
+    """A file in which these entries, or all of them, are objects too."""
+    data = load(path)
+    for name in data if names is None else names:
+        if not isinstance(data.get(name, {}), dict):
+            raise BadFile(f'{path} must have the content of "{name}" between {{ and }}')
+    return data
+
+
+def check_catalog(kits, cmd):
+    """`sync` follows an edit of the file, so it refuses every mistake. Another command refuses only what it cannot do
+    without, so that a mistake in one kit does not block the others."""
+    for name, kit in kits.items():
+        def refuse(problem):
+            raise BadFile(f'{CATALOG} has a mistake in the kit "{name}": {problem}')
+
+        if cmd in ("list", "share", "sync") and not isinstance(kit.get("about"), str):
+            refuse('it needs an "about" text')
+        if not isinstance(kit.get("global"), (bool, type(None))):
+            refuse('"global" must be true or false')
+        for key in ("needs", "detect", "skills", "plugins", "mcp", "rules"):
+            if not isinstance(kit.get(key, []), list) or not all(isinstance(item, str) for item in kit.get(key, [])):
+                refuse(f'"{key}" must be a list of names, such as ["one", "two"]')
+        for rule in kit.get("detect", []) if cmd in ("detect", "hook", "sync") else []:
+            try:
+                re.compile(rule.partition("~")[2])
+            except re.error as error:
+                refuse(f"the regex in {json.dumps(rule)} does not work: {error}")
 
 
 def as_text(data):
@@ -124,8 +179,11 @@ def locked():
 
 
 def load_record(root):
-    record = load_shipped(root, RECORD)
-    if not isinstance(record, dict) or not OWNER.exists() or record.get("owner") != OWNER.read_text():
+    try:
+        record = load_shipped(root, RECORD)
+    except NoObject:  # from someone else's repo, because we never write this
+        record = {}
+    if not OWNER.exists() or record.get("owner") != OWNER.read_text():
         record = {}
     record = {"on": [], "dismissed": [], "servers": {}, "previous": {}, "applied_to": str(root), **record}
     if isinstance(record["servers"], list):  # written by version 0.2, without the hashes
@@ -199,7 +257,7 @@ def is_personal(skill):
 
 def on_everywhere(kits, key, items):
     """Which of these skills or plugins are on in every project, apart from those that the next `sync` switches off."""
-    settings = load(CONFIG / "settings.json")
+    settings = load_objects(CONFIG / "settings.json", BLOCKS)
     if key == "skills":
         overrides = settings.get("skillOverrides", {})
         on = {s for s in items if is_personal(s) and overrides.get(s, "on") in ("on", "name-only")}
@@ -211,7 +269,7 @@ def on_everywhere(kits, key, items):
 def in_no_kit(kits):
     """What is installed and on everywhere without being in a kit. Connectors are not included."""
     found = {"skills": {p.parent.name for p in (CONFIG / "skills").glob("*/SKILL.md")},
-             "plugins": set(load(CONFIG / "settings.json").get("enabledPlugins", {}))}
+             "plugins": set(load_objects(CONFIG / "settings.json", BLOCKS).get("enabledPlugins", {}))}
     on = {key: on_everywhere(kits, key, items) for key, items in found.items()}
     on["mcp"] = set(load(CLAUDE_JSON).get("mcpServers") or {})
     on["rules"] = {p.relative_to(GLOBAL_RULES).with_suffix("").as_posix() for p in GLOBAL_RULES.rglob("*.md")}
@@ -221,15 +279,16 @@ def in_no_kit(kits):
 def desktop_connector_ids():
     """Read from the app's session records, the only place that has both the names and the IDs. The newest list wins."""
     for path in sorted(DESKTOP_SESSIONS.glob("*/*/local_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        servers = load(path).get("remoteMcpServersConfig")
-        if servers:
-            return {CONNECTOR + s["name"]: s["uuid"] for s in servers}
+        with contextlib.suppress(BadFile, OSError):  # the app may be writing this one. An older one does too.
+            servers = load(path).get("remoteMcpServersConfig")
+            if servers:
+                return {CONNECTOR + s["name"]: s["uuid"] for s in servers}
     return {}
 
 
 def git(root, *args):
     r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else None
+    return r.stdout.removesuffix("\n") if r.returncode == 0 else None  # a folder name can end in a space
 
 
 def find_roots(cwd):
@@ -238,7 +297,288 @@ def find_roots(cwd):
     checkout = Path(git(cwd, "rev-parse", "--show-toplevel") or cwd).resolve()
     common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     main = Path(common).resolve().parent if common and Path(common).name == ".git" else checkout
-    return checkout, main
+    return composed(checkout), composed(main)
+
+
+def composed(path):
+    """macOS finds a folder whether an accent in its name is one character or two. Claude Code writes it as one, so we do
+    too. On Linux, that can be another folder."""
+    one = Path(unicodedata.normalize("NFC", str(path)))
+    # os.path.exists is false in a folder that we may not read. Path.exists stops there.
+    return one if os.path.exists(one) and os.path.exists(path) and one.samefile(path) else path
+
+
+def git_files(tree):
+    """For a git worktree: its folder in the git folder, the git folder, and the place that git has noted for the worktree's
+    .git file. git would follow links in these paths, and Claude Code does not. None for any other folder."""
+    link = tree / ".git"
+    if not os.path.isfile(link):
+        return None
+    own = tree / link.read_text(errors="replace").strip()[len("gitdir: "):]
+    if not os.path.isfile(own / "commondir"):
+        return None
+    common, noted = (Path(os.path.normpath(own / (own / name).read_text(errors="replace").strip())) for name in ("commondir", "gitdir"))
+    return own, common, noted
+
+
+def shared_entry(root):
+    """Claude Code keeps one list of MCP servers for all worktrees of a bare repo or of a submodule. Returns the git folder
+    that it is kept under, and the name of this worktree in SHARED. None for a project with a list of its own. That can be a
+    copy of a worktree, or one that was moved without git, because git has noted another place for those."""
+    found = git_files(root)
+    if found:
+        own, common, noted = found
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            return (common, own.name) if noted.samefile(root / ".git") else None
+        return None
+    out = git(root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--is-bare-repository")
+    own, common, is_bare = (out or "\n\n").split("\n")
+    return (Path(common).resolve(), "") if own == common and is_bare == "true" and Path(common).samefile(root) else None
+
+
+def entry_before_move(root):
+    """What shared_entry gave before this worktree was moved without git. Claude Code has given it a list of its own since
+    then. None if it was not moved, or if this is a copy."""
+    found = git_files(root)
+    if found:
+        try:
+            found[2].stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return found[1], found[0].name
+    return None
+
+
+def servers_in(folder):
+    return load(CLAUDE_JSON).get("projects", {}).get(unicodedata.normalize("NFC", str(folder)), {}).get("mcpServers") or {}
+
+
+def worktrees(folder):
+    """The folder of each worktree of this git folder, by its name in there. This reads git's files, because git refuses to
+    list them in some places, such as the git folder of a deleted submodule."""
+    out = {}
+    with contextlib.suppress(OSError):
+        for own in sorted((folder / "worktrees").iterdir()):
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                out[own.name] = Path(os.path.normpath(own / (own / "gitdir").read_text().strip())).parent
+    return out
+
+
+def load_shared():
+    data = load(SHARED)
+    for entry in data.values():
+        parts = [entry.get(key, {}) for key in ("servers", "unfinished", "users")] if isinstance(entry, dict) else [None]
+        if not all(isinstance(part, dict) for part in parts) or not all(
+                isinstance(value, list) and all(isinstance(v, str) for v in value) for part in parts[1:] for value in part.values()):
+            raise BadFile(f"{SHARED} does not have the structure that kits writes. Restore the file. If you cannot, delete it. "
+                          "Then the MCP servers in worktrees that share them stay on until you remove them with `claude mcp remove`.")
+    return data
+
+
+def from_shared_list(tree, record):
+    """The servers in this worktree's own record that were on in the shared list. Before git learned where the worktree is,
+    it can have had a list of its own, and then its record is about that one."""
+    return set(record["servers"]) - set(servers_in(tree))
+
+
+def is_deleted(folder, user):
+    """Whether git deleted this worktree. A worktree or repo that we cannot reach still exists."""
+    try:
+        return bool(user) and not (folder / "worktrees" / user / USER_MARK).stat()
+    except FileNotFoundError:
+        return os.path.isfile(folder / "HEAD")
+    except OSError:
+        return False
+
+
+class SharedServers:
+    """What SHARED says about one git folder, compared with the MCP servers that are on there now. Call `use` for the
+    project that changes, then `apply`. A server that is on and not in `ours` belongs to the user."""
+    def __init__(self, folder, definitions):
+        self.folder, self.definitions = folder, definitions
+        data, self.present = load_shared(), servers_in(folder)
+        entry = {"servers": {}, "unfinished": {}, "users": {}, **data.get(str(folder), {})}
+        self.users = {user: set(names) for user, names in entry["users"].items() if not is_deleted(folder, user)}
+        if str(folder) not in data:
+            self.users.update(self.users_before_shared())
+        self.added = set()
+        self.ours = self.still_ours({**{s: [h] for s, h in entry["servers"].items()}, **entry["unfinished"]})
+        self.unfinished = set(entry["unfinished"]) - set(self.present)
+
+    def users_before_shared(self):
+        """Version 0.4.3 noted in each worktree what its kits need. Whether kits added the server is not certain there."""
+        users = {}
+        for tree in [self.folder, *worktrees(self.folder).values()]:
+            with contextlib.suppress(Exception):  # any content can be in a repo, and must not stop this project
+                entry, record = shared_entry(tree), load_record(composed(tree.resolve()))
+                if entry and entry[0] == self.folder and record["on"] and record["servers"]:
+                    users[entry[1]] = from_shared_list(tree, record)
+        return users
+
+    def still_ours(self, hashes):
+        """Those of these servers that are on with a definition from kits. The user can have changed or removed one."""
+        on = {s: server_hash(d) for s, d in servers_in(self.folder).items() if s in hashes}
+        return {s: h for s, h in on.items() if h in hashes[s]}
+
+    def use(self, user, needed, asked_for, is_repair):
+        """This worktree now needs these servers. One that it needed before and that is off was turned off by the user, so
+        it stays off, unless the user asks for it or the last change stopped halfway."""
+        before = self.users.get(user, set())
+        self.added = {s for s in needed - set(self.present) if s in asked_for or is_repair or s not in before}
+        self.users[user] = needed
+
+    def places(self, server):
+        """Where the kits are that need this server."""
+        folders = {"": self.folder, **worktrees(self.folder)}
+        return " and ".join(str(folders.get(user, user)) for user, names in sorted(self.users.items()) if server in names)
+
+    @property
+    def needed(self):
+        return set().union(*self.users.values())
+
+    @property
+    def outdated(self):
+        return {s for s in set(self.ours) & self.needed & set(self.definitions) if self.ours[s] != server_hash(self.definitions[s])}
+
+    @property
+    def to_add(self):
+        return self.added | self.outdated | self.unfinished & self.needed & set(self.definitions)
+
+    @property
+    def to_remove(self):
+        return set(self.ours) - self.needed
+
+    def apply(self, root):
+        """Runs `claude mcp` in this folder, which has to share the servers. SHARED is written first, so that a run that
+        stops halfway can be repeated from any worktree."""
+        to_add, outdated, to_remove = self.to_add, self.outdated, self.to_remove
+        hashes = {s: [h] for s, h in self.ours.items()}
+        hashes.update({s: [*hashes.get(s, []), server_hash(self.definitions[s])] for s in to_add})
+        waiting = {s: [] for s in self.unfinished & self.needed}
+        self.save({s: h[0] for s, h in hashes.items() if s not in to_add}, {**waiting, **{s: hashes[s] for s in to_add}})
+        try:
+            for server in sorted(to_remove | outdated):
+                mcp(root, "remove", server)
+            for server in sorted(to_add):
+                mcp(root, "add-json", server, json.dumps(self.definitions[server]))
+        finally:
+            self.ours = self.still_ours(hashes)
+            off = (set(waiting) | to_add) - set(servers_in(self.folder))
+            self.save(self.ours, {s: [] for s in off})
+
+    def save(self, servers, unfinished):
+        before = load_shared()
+        users = {user: sorted(names) for user, names in self.users.items() if names}
+        for user in self.users:
+            if user:
+                mark = self.folder / "worktrees" / user / USER_MARK
+                if user in users and not is_marked(mark):
+                    mark.touch()
+                elif user not in users:
+                    mark.unlink(missing_ok=True)
+        after = {}
+        for folder, entry in before.items():
+            is_same = folder != str(self.folder) and os.path.exists(folder) and self.folder.samefile(folder)
+            if is_same:  # the folder's name has other upper and lower case now, and so has Claude Code's name for the list
+                entry = {**entry, "users": {u: names for u, names in entry.get("users", {}).items() if u not in users}}
+            after[folder] = entry
+        after[str(self.folder)] = {"servers": servers, "unfinished": unfinished, "users": users}
+        if not (servers or unfinished or users):
+            del after[str(self.folder)]
+        if after != before:
+            save_own(SHARED, after)
+
+
+def is_marked(mark):
+    try:
+        return bool(mark.stat())
+    except FileNotFoundError:
+        return False
+
+
+@contextlib.contextmanager
+def folder_that_shares(folder):
+    """A folder in which `claude mcp` changes the servers kept under this git folder. If no worktree is left that can be
+    used, that is an empty one that is deleted right after. It is made by hand, because `git worktree add` runs hooks, and
+    fails in a repo without commits and in the git folder of a deleted submodule."""
+    for tree in [folder, *worktrees(folder).values()]:
+        with contextlib.suppress(OSError):
+            entry = shared_entry(tree)
+            if entry and entry[0] == folder and os.access(tree, os.R_OK | os.X_OK):
+                break
+    else:
+        tree = None
+    if tree:
+        yield tree
+        return
+    with tempfile.TemporaryDirectory(prefix=TEMPORARY) as path:
+        tree = Path(path).resolve()
+        own = folder / "worktrees" / tree.name
+        try:
+            own.mkdir(parents=True)
+            (own / "commondir").write_text("../..\n")
+            (own / "gitdir").write_text(f"{tree / '.git'}\n")
+            (own / "HEAD").write_text((folder / "HEAD").read_text())
+            (tree / ".git").write_text(f"gitdir: {own}\n")
+            yield tree
+        finally:
+            delete_temporary(folder)
+
+
+def delete_temporary(folder):
+    """A run that was killed can also have left it."""
+    for own in sorted((folder / "worktrees").glob(f"{TEMPORARY}*")):
+        shutil.rmtree(own)
+        with contextlib.suppress(OSError):  # the user's worktrees are in there too
+            own.parent.rmdir()
+
+
+def clean_folder(folder, definitions, gone=None):
+    """Turns off the shared servers that only deleted worktrees needed, or the worktree `gone`."""
+    delete_temporary(folder)
+    shared = SharedServers(folder, definitions)
+    if gone in shared.users:
+        shared.users[gone] = set()
+    to_remove = shared.to_remove
+    if to_remove | shared.to_add:
+        with folder_that_shares(folder) as root:
+            shared.apply(root)
+    else:
+        shared.save(shared.ours, {s: [] for s in shared.unfinished & shared.needed})
+    if to_remove:
+        print(f"{folder}: {turned_off(to_remove)}")
+
+
+def clean_shared(kits):
+    """Cleans up in every shared git folder that we can reach. Returns what failed."""
+    definitions, failed = {s: d for s, d in load_definitions(kits).items() if isinstance(d, dict)}, []
+    try:
+        folders = [Path(folder) for folder in load_shared()]
+    except (BadFile, OSError) as error:
+        return [str(error)]
+    for folder in folders:
+        if os.path.isfile(folder / "HEAD"):  # else it was moved or deleted, or it is out of reach
+            try:
+                clean_folder(folder, definitions)
+            except (OSError, SystemExit, BadFile) as error:
+                failed.append(f"{folder}: {error}")
+    return failed
+
+
+def turned_off(servers):
+    return f"MCP servers turned off ({', '.join(sorted(servers))}): they keep running in open sessions. Start a new session."
+
+
+def how_to_remove(root, servers):
+    commands = " and ".join(f"`claude mcp remove {shlex.quote(s)} --scope local`" for s in sorted(servers))
+    return f"run {commands} in {root}"
+
+
+def known_folders():
+    """The projects that Claude Code was opened in. For a bare repo or a submodule's git folder, that is each worktree."""
+    for folder in map(Path, load(CLAUDE_JSON).get("projects", {})):
+        yield folder
+        if os.path.isfile(folder / "HEAD"):  # false for a folder that we may not read. Path.is_file stops there.
+            yield from worktrees(folder).values()
 
 
 def files(root):
@@ -311,6 +651,11 @@ def mcp(root, *args, scope="local"):
                  "The change is only partly made. Fix the problem and run the same command again.")
 
 
+def load_definitions(kits):
+    """The content of MCP. The user can have a text in it that is no server, such as a comment."""
+    return load_objects(MCP, listed(kits, kits, "mcp"))
+
+
 def server_hash(definition):
     """`claude mcp` adds the default type and empty fields to a definition, so those do not count."""
     fields = {k: v for k, v in definition.items() if v not in ([], {}, "stdio")}
@@ -331,7 +676,8 @@ def record_to_change(root):
 def change(root, kits, names, turn_on, repos=None):
     """Turns kits on or off in a project. Without names, it brings the kits that are on in line with kits.json, and keeps
     what the user changed or deleted by hand. `repos` is the new content of REPOS, saved once nothing can be refused."""
-    record, settings, servers = record_to_change(root), load(root / SETTINGS), load(MCP)
+    record, settings = record_to_change(root), load_objects(root / SETTINGS, BLOCKS)
+    servers = {s: d for s, d in load_definitions(kits).items() if isinstance(d, dict)}
     original = json.dumps(settings)
     before = set(record["on"])
     on = (before | set(names) if turn_on else before - set(names)) & set(kits)
@@ -343,17 +689,32 @@ def change(root, kits, names, turn_on, repos=None):
         return items(kit_names, "mcp") - connectors(kits, kit_names)
 
     # A change that was not finished, or a move to another folder, can also be why an item is missing. Then it comes back.
-    is_repair = record["applied_to"] != str(root)
+    is_repair = composed(Path(record["applied_to"] or "")) != root  # version 0.4.3 could write an accent as two characters
     known = {} if is_repair else record["previous"]
     known = {key: set(known.get(block, {})) for block, (key, _) in BLOCKS.items()}
 
-    present = load(CLAUDE_JSON).get("projects", {}).get(str(root), {}).get("mcpServers") or {}
-    ours = set(record["servers"]) & set(present)
-    outdated = {s for s in ours & servers_of(on) & set(servers)
-                if record["servers"][s] == server_hash(present[s]) != server_hash(servers[s])}
-    deleted = set() if is_repair else set(record["servers"]) - set(present) - servers_of(set(names) & on)
-    to_add = servers_of(on) - set(present) - deleted | outdated
-    to_remove = ours - servers_of(on)
+    entry, needed = shared_entry(root), servers_of(on)
+    if entry:
+        shared, from_before = SharedServers(entry[0], servers), set(record["servers"])  # version 0.4.3 kept them there
+        known_before = from_shared_list(root, record)
+        present, record["servers"] = shared.present, {}
+        needed_before = servers_of(before & set(kits)) | shared.users.get(entry[1], set()) | from_before
+        if not is_repair:
+            shared.users[entry[1]] = shared.users.get(entry[1], set()) | known_before
+        # A moved worktree still has its name in SHARED. A record from another folder that is not in there says nothing here.
+        shared.use(entry[1], needed, servers_of(set(names) & on), record["applied_to"] is None or is_repair and bool(from_before))
+        to_add, outdated, to_remove = shared.to_add, shared.outdated, shared.to_remove
+        in_use = (needed_before - needed) & set(present) & shared.needed
+        not_ours = (needed_before - shared.needed) & set(present) - set(shared.ours)
+        never_ours = from_before & needed & set(present) - set(shared.ours)
+    else:
+        present, in_use, not_ours, never_ours = servers_in(root), set(), set(), set()
+        ours = set(record["servers"]) & set(present)
+        outdated = {s for s in ours & needed & set(servers)
+                    if record["servers"][s] == server_hash(present[s]) != server_hash(servers[s])}
+        deleted = set() if is_repair else set(record["servers"]) - set(present) - servers_of(set(names) & on)
+        to_add = needed - set(present) - deleted | outdated
+        to_remove = ours - needed
     if to_add - set(servers):
         sys.exit(f"No definition in {MCP} for: {', '.join(sorted(to_add - set(servers)))}. Nothing was changed.")
     no_text = unreadable(items(set(names) & on, "rules"))
@@ -362,8 +723,9 @@ def change(root, kits, names, turn_on, repos=None):
 
     # Record first, so that a run that stops halfway can be repeated or undone.
     record["on"], record["applied_to"] = sorted(before | on), None
-    unchanged = {s for s in ours & set(servers) if server_hash(present[s]) == server_hash(servers[s])}
-    record["servers"].update({s: server_hash(servers[s]) for s in to_add | unchanged})
+    if not entry:
+        unchanged = {s for s in ours & set(servers) if server_hash(present[s]) == server_hash(servers[s])}
+        record["servers"].update({s: server_hash(servers[s]) for s in to_add | unchanged})
     for block, (key, _) in BLOCKS.items():
         previous = record["previous"].setdefault(block, {})
         for item in sorted(items(on, key) - set(previous)):
@@ -391,17 +753,27 @@ def change(root, kits, names, turn_on, repos=None):
             del settings[block]
     if settings != load(root / SETTINGS):
         save(root / SETTINGS, settings)
-    for server in sorted(to_remove | outdated):
-        mcp(root, "remove", server)
-    for server in sorted(to_add):
-        mcp(root, "add-json", server, json.dumps(servers[server]))
+    if entry:
+        shared.apply(root)
+    else:
+        for server in sorted(to_remove | outdated):
+            mcp(root, "remove", server)
+        for server in sorted(to_add):
+            mcp(root, "add-json", server, json.dumps(servers[server]))
+        moved = entry_before_move(root)
+        if moved and str(moved[0]) in load_shared():
+            clean_folder(moved[0], servers, gone=moved[1])
 
     record["on"], record["applied_to"] = sorted(on), str(root)
     record["dismissed"] = sorted(set(record["dismissed"]) - (set(names) & on))
-    record["servers"] = {s: h for s, h in sorted(record["servers"].items()) if s in servers_of(on)}
+    record["servers"] = {s: h for s, h in sorted(record["servers"].items()) if s in needed}
     record["previous"] = {b: p for b, p in record["previous"].items() if p}
     save_record(root, record)
-    if not names and not to_add | to_remove and before == on and json.dumps(settings) == original:
+    if never_ours:
+        print(f"{root}: You or version 0.4.3 of kits added these MCP servers, so kits does not update them or turn them off: "
+              f"{', '.join(sorted(never_ours))}. To hand them over to kits, {how_to_remove(root, never_ours)}. "
+              "Then run `kits add` with the kit that needs them.")
+    if not names and not to_add | to_remove | not_ours and before == on and json.dumps(settings) == original:
         return
 
     active = with_needs(kits, on)
@@ -419,7 +791,14 @@ def change(root, kits, names, turn_on, repos=None):
         print(f"MCP servers ({', '.join(sorted(to_add))}): run /reload-plugins. If one is still missing, start a new session.")
     to_remove -= servers_of(everywhere(kits))
     if to_remove:
-        print(f"MCP servers turned off ({', '.join(sorted(to_remove))}): they keep running in open sessions. Start a new session.")
+        print(turned_off(to_remove))
+    if not_ours:
+        print("MCP servers still on, because you added or changed them, or version 0.4.3 of kits added them: "
+              f"{', '.join(sorted(not_ours))}. "
+              f"To turn them off, {how_to_remove(root, not_ours)}.")
+    if in_use:
+        print(f"MCP servers still on, because a kit in another worktree uses them: "
+              f"{', '.join(f'{s} (in {shared.places(s)})' for s in sorted(in_use))}")
     held = connectors(kits, [k for k in kits if not k.startswith(REPO)])  # only the user's own kits keep connectors off
     if turn_on and held & connectors(kits, changed):
         print(f"Connectors ({', '.join(sorted(held & connectors(kits, changed)))}): on. "
@@ -439,10 +818,9 @@ def change(root, kits, names, turn_on, repos=None):
 
 
 def refresh(kits):
-    """Gives each project that has kits on what was added to those kits, and takes away what was removed.
-    Claude Code lists the projects that it was opened in."""
+    """Gives each project that has kits on what was added to those kits, and takes away what was removed."""
     done, failed = {HOME, CONFIG}, []
-    for folder in map(Path, load(CLAUDE_JSON).get("projects", {})):
+    for folder in known_folders():
         try:
             root = find_roots(folder)[1] if (folder / ".git").is_file() else folder  # a worktree has a .git file
             is_on = root not in done and load_record(root)["on"]
@@ -453,10 +831,11 @@ def refresh(kits):
         if is_on:
             try:
                 change(root, project_kits(kits, root), [], True)
-            except (OSError, SystemExit) as error:
+            except (OSError, SystemExit, BadFile) as error:
                 failed.append(f"{root}: {error}")
             except Exception as error:
                 failed.append(f"{root}: its {SETTINGS} or {RECORD} cannot be used ({type(error).__name__})")
+    failed += clean_shared(kits)
     if failed:
         sys.exit("\n".join(["Some projects did not get the change to their kits:", *failed]))
 
@@ -493,9 +872,9 @@ def move_rules(rules, source, target):
 
 def sync(kits):
     path = CONFIG / "settings.json"
-    settings = load(path)
+    settings = load_objects(path, BLOCKS)
     installed = load(CONFIG / "plugins/installed_plugins.json").get("plugins", {})
-    definitions, user_servers = load(MCP), load(CLAUDE_JSON).get("mcpServers") or {}  # Claude Code can write null
+    definitions, user_servers = load_definitions(kits), load(CLAUDE_JSON).get("mcpServers") or {}  # Claude Code can write null
     stay_on = everywhere(kits)
 
     overrides, plugins = settings.setdefault("skillOverrides", {}), settings.setdefault("enabledPlugins", {})
@@ -587,7 +966,10 @@ def check_team(shipped, is_own=False):
 
 
 def load_team(checkout):
-    return check_team(load_shipped(checkout, TEAM))
+    try:
+        return check_team(load_shipped(checkout, TEAM))
+    except (AttributeError, TypeError):
+        raise BadFile(f"{checkout / TEAM} does not have the structure that `kits share` writes") from None
 
 
 def short_source(source):
@@ -663,9 +1045,14 @@ def share(checkout, kits, names):
         print(f"Warning: git ignores {TEAM} in this project, so a commit will not include it.")
 
 
+def load_repos():
+    """Version 0.4.3 wrote an accent in a folder's name as macOS stores it, which can be two characters."""
+    return {str(composed(Path(folder))): repo for folder, repo in load(REPOS).items()}
+
+
 def project_kits(kits, root, repos=None):
     """The user's kits, and the repo kits that they turned on in this project."""
-    repo = (load(REPOS) if repos is None else repos).get(str(root), {}).get("kits", {})
+    repo = (load_repos() if repos is None else repos).get(str(root), {}).get("kits", {})
     return {**kits, **{REPO + name: {**kit, "needs": [REPO + n for n in kit["needs"]]} for name, kit in repo.items()}}
 
 
@@ -674,7 +1061,7 @@ def all_kits(kits):
     `sync` keeps off in other projects. It leaves out the connectors of repo kits, because only the user's own kits hold
     those, and skills that are not in the user's skills folder, because Claude Code can have one with the same name."""
     out = dict(kits)
-    for root, repo in load(REPOS).items():
+    for root, repo in load_repos().items():
         for name, kit in repo["kits"].items():
             out[f"{root} {name}"] = {"skills": [s for s in kit["skills"] if s not in repo["on_everywhere"] and is_personal(s)],
                                      "plugins": [p for p in kit["plugins"] if p not in repo["on_everywhere"]]}
@@ -705,7 +1092,7 @@ def some(offers):
 
 def accept(root, kits, team, names):
     """The new content of REPOS, with a copy of these repo kits as they are in the repo at this moment."""
-    repos, everything = load(REPOS), all_kits(kits)
+    repos, everything = load_repos(), all_kits(kits)
     chosen = {**repos.get(str(root), {}).get("kits", {}), **{name: team[name] for name in with_needs(team, names)}}
     stays_on = sorted(i for key in ("skills", "plugins") for i in on_everywhere(everything, key, listed(chosen, chosen, key)))
     return {**repos, str(root): {"kits": chosen, "on_everywhere": stays_on}}
@@ -713,7 +1100,7 @@ def accept(root, kits, team, names):
 
 def forget(root):
     """Drops the copies of repo kits that are no longer on."""
-    repos = load(REPOS)
+    repos = load_repos()
     if str(root) in repos:
         repo, on = repos.pop(str(root)), with_needs(project_kits({}, root), load_record(root)["on"])
         kits = {name: kit for name, kit in repo["kits"].items() if REPO + name in on}
@@ -759,7 +1146,18 @@ def print_installs(kits, team, skill_sources, market_sources, names):
 
 def main():
     cmd, names = (sys.argv[1] if len(sys.argv) > 1 else "help"), sys.argv[2:]
-    kits = load(CATALOG)
+    if cmd in ("help", "--help", "-h"):
+        return print(__doc__)
+    if cmd in ("list", "detect", "sync", "held", "rules", "hook"):
+        if names:
+            sys.exit(f"`kits {cmd}` takes no names, so nothing was done with: {' '.join(names)}")
+    elif cmd not in ("add", "remove", "share", "dismiss"):
+        sys.exit(f"unknown command: {cmd}. `kits help` lists the commands.")
+    elif not names and cmd != "dismiss":
+        sys.exit(f"`kits {cmd}` needs the name of a kit. `kits list` shows them.")
+    kits = load_objects(CATALOG)
+    if cmd not in ("held", "rules"):  # the mod runs these two, and a mistake that they can do without must not stop them
+        check_catalog(kits, cmd)
     if not kits and not load(REPOS) and (cmd in ("list", "detect", "remove", "sync", "share")
                                          or cmd == "add" and not all(n.startswith(REPO) for n in names)):
         sys.exit(f"No kits yet. Create {CATALOG} (example: {SCRIPT.parent / 'examples/kits.json'}), "
@@ -772,7 +1170,10 @@ def main():
         with locked():
             sync(all_kits(kits))
             return refresh(kits)
-    checkout, root = find_roots(Path(os.environ.get("KITS_PROJECT") or Path.cwd()))
+    folder = Path(os.environ.get("KITS_PROJECT") or Path.cwd())
+    if cmd in ("add", "remove", "share", "dismiss") and not folder.is_dir():
+        sys.exit(f"{folder} does not exist. Nothing was changed.")
+    checkout, root = find_roots(folder)
     try:
         record = load_record(root)
     except Exception:
@@ -813,7 +1214,7 @@ def main():
         for name, why in detect(checkout, kits).items():
             print(f"{name:13} {why}{'  (on)' if name in active else ''}")
         print("Never detected, choose by task:", ", ".join(k for k, v in kits.items() if not v.get("detect") and k not in always))
-    elif cmd == "dismiss" or cmd in ("add", "remove", "share") and names:
+    elif cmd in ("add", "remove", "share", "dismiss"):
         if root in (HOME, CONFIG):
             sys.exit(f"{root} is your global setup, not a project. Run this inside a project.")
         with locked():
@@ -872,8 +1273,11 @@ def main():
                   "that the user keeps off globally. In your first reply, offer in one line to turn them on. If the user "
                   f"agrees, load the project-kits skill. If they say no, run `{SCRIPT} dismiss <kit>`. "
                   "No answer is not a no.")
-    else:
-        print(__doc__)
 
 
-main()
+try:
+    main()
+except BadFile as error:
+    sys.exit(f"{error}")
+except OSError as error:
+    sys.exit(f"{error}. If this was a change, it can be partly made. Fix the problem and run the same command again.")

@@ -17,7 +17,7 @@ CATALOG = {
 }
 # Mimics the real CLI: servers in local scope (per directory) or user scope, error on duplicate add and on missing remove.
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, sys, fcntl
+import json, os, subprocess, sys, fcntl, unicodedata
 from pathlib import Path
 db = Path(os.environ["HOME"]) / ".claude.json"
 a = sys.argv[1:]
@@ -25,7 +25,15 @@ if (Path(os.environ["HOME"]) / "mcp-broken").exists(): sys.exit("boom")
 with open(str(db) + ".lock", "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     d = json.loads(db.read_text()) if db.exists() else {}
-    p = d.setdefault("projects", {}).setdefault(os.getcwd(), {})
+    git = subprocess.run("git rev-parse --path-format=absolute --git-dir --git-common-dir".split(), capture_output=True, text=True)
+    own, shared = git.stdout.splitlines() or ("", "")
+    link = Path(".git").read_text().strip()[len("gitdir: "):] if Path(".git").is_file() else ""
+    if own != shared and link:  # the real one takes the path as it is in the files, and does not follow links
+        back = Path(link) / (Path(link) / "gitdir").read_text().strip()
+        if not (back.exists() and back.samefile(".git")): own = shared  # moved without git, or a copy: a list of its own
+        shared = os.path.normpath(os.path.join(os.getcwd(), link, (Path(link) / "commondir").read_text().strip()))
+    key = shared if own != shared and not shared.endswith("/.git") else os.getcwd()  # as the real one does
+    p = d.setdefault("projects", {}).setdefault(unicodedata.normalize("NFC", key), {})
     s = p["mcpServers"] = p.get("mcpServers") or {}
     if a[-2:] == ["--scope", "user"]: s = d.setdefault("mcpServers", {})
     if a[:2] == ["mcp", "add-json"]:
@@ -354,6 +362,10 @@ class Kits(unittest.TestCase):
             (folder / f"local_{n}.json").write_text(json.dumps(record))
             os.utime(folder / f"local_{n}.json", (n, n))
         (folder / "account-plugins-sent.json").write_text('["a"]')  # the app keeps other files there too
+        self.run_kits("sync")
+        self.assertEqual(self.held(), {"claude.ai Gmail": "id-1"})
+        (folder / "local_9.json").write_text('{"remoteMcpServersConfig": [')  # the newest, and cut off
+        (self.kits / "connectors.json").unlink()
         self.run_kits("sync")
         self.assertEqual(self.held(), {"claude.ai Gmail": "id-1"})
 
@@ -735,6 +747,30 @@ class Kits(unittest.TestCase):
         self.catalog({"ios": {"about": "a", "skills": ["new"]}})
         self.run_kits("sync")
         self.assertEqual(self.local(), {"skillOverrides": {"new": "on"}})
+
+    def test_a_record_that_is_no_object_is_ignored(self):
+        (self.p / ".claude").mkdir()
+        for content in ("[]", "null"):
+            for command in ("list", "detect", "hook", "rules", "add ios", "remove ios", "dismiss ios"):
+                with self.subTest(content=content, command=command):
+                    (self.p / ".claude/kits.local.json").write_text(content)
+                    self.run_kits(*command.split())
+
+    def test_a_project_that_kits_may_not_read_does_not_stop_sync(self):
+        closed = self.home / "closed"
+        (closed / "project").mkdir(parents=True)
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        self.git(self.home, "clone", "-q", "--bare", str(self.p), "bare")
+        self.git(self.home / "bare", "worktree", "add", "-q", str(closed / "tree"))
+        self.opened(closed / "project", self.home / "bare", self.p)
+        self.run_kits("add", "ios")
+        self.catalog({"ios": {"about": "a", "skills": ["new"]}})
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        r = self.run_kits("sync")
+        self.assertEqual(self.local(), {"skillOverrides": {"new": "on"}})
+        for folder in ("project", "tree"):
+            self.assertIn(f"Skipped {closed / folder}", r.stdout)
 
     def test_one_bad_project_does_not_stop_sync(self):
         bad, broken = self.repo("a-bad"), self.repo("b-broken")
@@ -1139,6 +1175,67 @@ class Kits(unittest.TestCase):
         (self.p / "Package.swift").touch()
         self.assertIn("ios", self.run_kits("hook").stdout)
 
+    def test_a_mistake_in_a_file_gives_one_line_that_names_it(self):
+        catalog, project = self.kits / "kits.json", self.p / ".claude/settings.local.json"
+        project.parent.mkdir()
+        good = {catalog: catalog.read_text(), project: '{"permissions": {}}', self.kits / "mcp.json": '{"ida": {"command": "ida"}}',
+                self.home / ".claude/settings.json": "{}", self.p / ".claude/kits.json": "{}"}
+        cases = [(catalog, text, command, "") for text in ('{"rev": {"about": "a"},}', "[]", '{"rev": null}') for command in ("list", "hook", "sync")]
+        cases += [(catalog, json.dumps({"rev": {"about": "a", **kit}}), command, '"rev"') for command in ("detect", "hook", "sync")
+                  for kit in ({"detect": "*.blend"}, {"skills": "re-a"}, {"mcp": [1]}, {"global": "false"}, {"detect": ["*~("]})]
+        cases += [(catalog, '{"rev": {"about": null}}', command, '"rev"') for command in ("list", "share rev", "sync")]
+        cases += [(project, text, "add rev", "") for text in ("{,}", "[]", '{"skillOverrides": null}')]
+        cases += [(self.kits / "mcp.json", text, "add rev", "") for text in ("{,}", '{"ida": "x"}')]
+        cases += [(self.home / ".claude/settings.json", text, "sync", "") for text in ("{,}", '{"enabledPlugins": []}')]
+        cases += [(self.p / ".claude/kits.json", text, "share rev", "") for text in ("<<<<<<< HEAD", '{"kits": []}')]
+        for path, text, command, kit in cases:
+            with self.subTest(file=path.name, text=text, command=command):
+                for file, content in {**good, path: text}.items():
+                    file.write_text(content)
+                r = self.run_kits(*command.split(), ok=False)
+                self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (1, "", 1), r.stderr)
+                self.assertIn(str(path), r.stderr)
+                self.assertIn(kit, r.stderr)
+                for file, content in {**good, path: text}.items():
+                    self.assertEqual(file.read_text(), content)
+
+    def test_a_wrong_command_line_gives_one_line_and_changes_nothing(self):
+        gone = self.home / "gone"
+        for command, message in (("ad ios", "unknown command: ad"), ("add", "needs the name"), ("remove", "needs the name"),
+                                 ("share", "needs the name"), ("sync ios", "takes no names"), ("list ios", "takes no names")):
+            r = self.run_kits(*command.split(), ok=False)
+            self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (1, "", 1), command)
+            self.assertIn(message, r.stderr)
+        self.addCleanup(os.environ.pop, "KITS_PROJECT", None)
+        os.environ["KITS_PROJECT"] = str(gone)  # the launcher sets it to the current folder, which may be deleted by now
+        for command in ("add ios", "remove ios", "share ios", "dismiss"):
+            r = self.run_kits(*command.split(), ok=False)
+            self.assertEqual((r.returncode, r.stderr), (1, f"{gone} does not exist. Nothing was changed.\n"), command)
+        self.assertEqual(json.loads(self.run_kits("held").stdout), {})
+        self.assertFalse(gone.exists())
+        self.assertEqual(json.loads((self.home / ".claude/settings.json").read_text()), {})
+        for command in ([], ["help"], ["--help"]):
+            self.assertIn("kits add <kit>", self.run_kits(*command).stdout)
+
+    def test_a_folder_that_cannot_be_written_gives_one_line(self):
+        folder = self.p / ".claude"
+        folder.mkdir()
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        r = self.run_kits("add", "ios", ok=False)
+        self.assertEqual((r.returncode, len(r.stderr.splitlines())), (1, 1), r.stderr)
+        self.assertIn(str(folder), r.stderr)
+
+    def test_a_folder_name_that_ends_in_a_space(self):
+        spaced = self.repo("proj one ")
+        (self.p / "Package.swift").touch()
+        (spaced / "vite.config.ts").touch()
+        for project, kit in ((self.p, "ios"), (spaced, "web")):
+            self.assertEqual([line.split()[0] for line in self.run_kits("detect", cwd=project).stdout.splitlines()[:-1]], [kit])
+        self.run_kits("share", "web", cwd=spaced)
+        self.assertTrue((spaced / ".claude/kits.json").exists())
+        self.assertFalse((self.p / ".claude").exists())
+
     def test_detect_does_not_read_a_file_without_end(self):
         endless = self.home / "pipe"  # like a link to /dev/zero, but it cannot fill the memory if this test fails
         os.mkfifo(endless)
@@ -1149,6 +1246,611 @@ class Kits(unittest.TestCase):
         (self.p / "early.txt").write_text(" " * 999_995 + "react")
         out = self.run_kits("detect", timeout=60).stdout
         self.assertEqual([line.split()[0] for line in out.splitlines()[:-1]], ["early", "name"])
+
+    def test_files_of_version_0_4_3_with_a_decomposed_accent(self):
+        project = self.repo("cafe\u0301")
+        self.team({"kits": {"t": {"about": "t", "skills": ["s"]}}}, project)
+        self.run_kits("add", "ios", "repo:t", cwd=project)
+        for file in (self.kits / "repos.json", project / ".claude/kits.local.json"):
+            text = file.read_text()
+            self.assertIn("caf\u00e9", text)
+            file.write_text(text.replace("caf\u00e9", "cafe\u0301"))
+        self.write_local({"skillOverrides": {"s": "on"}}, project)  # the user deleted what the ios kit added
+        out = self.run_kits("add", "rev", cwd=project).stdout
+        self.assertIn("kits on: ios, repo:t, rev", out)
+        self.assertEqual(self.local(project)["skillOverrides"], {"s": "on", "re-a": "on"})
+        self.run_kits("remove", "repo:t", cwd=project)
+        self.assertEqual(json.loads((self.kits / "repos.json").read_text()), {})
+
+    def test_a_mistake_that_a_command_can_do_without_does_not_stop_it(self):
+        mcp = '{"_comment": "my servers", "ida": {"command": "ida"}}'
+        (self.kits / "mcp.json").write_text(mcp)
+        for mistake, refused in (({"skills": ["q"]}, ("list", "sync")), ({"about": "z", "detect": ["*~("]}, ("detect", "hook", "sync")),
+                                 ({"about": "z", "global": None}, ())):
+            self.catalog({**CATALOG, "zzz": mistake})
+            for command in ("add rev", "remove rev", "dismiss web", "sync", "list", "detect", "hook"):
+                result = self.run_kits(*command.split(), ok=False)
+                self.assertEqual(result.returncode, 1 if command in refused else 0, (command, result.stderr))
+                self.assertIs('in the kit "zzz"' in result.stderr, command in refused)
+        self.assertEqual((self.kits / "mcp.json").read_text(), mcp)
+
+    def test_held_below_a_folder_that_kits_may_not_read(self):
+        self.catalog({"mail": {"about": "m", "mcp": ["claude.ai Gmail"]}})
+        locked = self.home / "locked"; (locked / "p").mkdir(parents=True)
+        os.environ["KITS_PROJECT"] = str(locked / "p"); self.addCleanup(os.environ.pop, "KITS_PROJECT")
+        locked.chmod(0); self.addCleanup(locked.chmod, 0o700)
+        self.assertEqual(json.loads(self.run_kits("held").stdout), {"claude.ai Gmail": None})
+
+    def check_servers_follow_the_kit(self, project, key):
+        """Turns a kit on twice, changes its server's definition, and turns the kit off."""
+        self.run_kits("add", "rev", cwd=project)
+        self.run_kits("add", "rev", cwd=project)
+        self.assertEqual(self.servers(key), {"ida"})
+        (self.kits / "mcp.json").write_text('{"ida": {"command": "ida-2"}}')
+        self.run_kits("sync")
+        servers = json.loads((self.home / ".claude.json").read_text())["projects"][str(key)]["mcpServers"]
+        self.assertEqual(servers["ida"]["command"], "ida-2")
+        self.run_kits("remove", "rev", cwd=project)
+        self.assertEqual(self.servers(key), set())
+
+    def test_servers_in_a_folder_with_a_decomposed_accent(self):
+        self.check_servers_follow_the_kit(self.repo("cafe\u0301"), self.home / "caf\u00e9")
+
+    def test_servers_in_a_worktree_of_a_bare_repo(self):
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        bare, tree = self.home / "site.git", self.home / "tree"
+        self.git(self.home, "clone", "-q", "--bare", str(self.p), str(bare))
+        self.git(bare, "worktree", "add", "-q", str(tree), "-b", "other")
+        self.check_servers_follow_the_kit(tree, bare)
+
+    def shared_worktrees(self):
+        """Two worktrees of a bare repo, and the folder that has their MCP servers."""
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        bare, a, b = self.home / "site.git", self.home / "a", self.home / "b"
+        self.git(self.home, "clone", "-q", "--bare", str(self.p), str(bare))
+        for tree in (a, b):
+            self.git(bare, "worktree", "add", "-q", str(tree), "-b", tree.name)
+        return bare, a, b
+
+    def test_a_server_stays_on_while_another_worktree_uses_it(self):
+        bare, a, b = self.shared_worktrees()
+        for first, second in ((a, b), (b, a)):
+            self.run_kits("add", "rev", cwd=a); self.run_kits("add", "rev", cwd=b)
+            self.assertIn("a kit in another worktree uses them: ida", self.run_kits("remove", "rev", cwd=first).stdout)
+            self.assertEqual(self.servers(bare), {"ida"})
+            self.assertIn("MCP servers turned off (ida)", self.run_kits("remove", "rev", cwd=second).stdout)
+            self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_that_worktrees_share_follows_mcp_json(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a); self.run_kits("add", "rev", cwd=b)
+        for command in ("ida-2", "ida-3"):
+            (self.kits / "mcp.json").write_text(json.dumps({"ida": {"command": command}}))
+            self.run_kits("sync")
+            servers = json.loads((self.home / ".claude.json").read_text())["projects"][str(bare)]["mcpServers"]
+            self.assertEqual(servers["ida"]["command"], command)
+            if a.exists():
+                self.git(bare, "worktree", "remove", "--force", str(a))
+        self.run_kits("remove", "rev", cwd=b)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_of_a_deleted_worktree_goes_with_the_next_one(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        self.git(bare, "worktree", "remove", "--force", str(a))
+        self.run_kits("add", "rev", cwd=b); self.run_kits("remove", "rev", cwd=b)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_that_a_deleted_worktree_left_on_goes(self):
+        bare, a, b = self.shared_worktrees()
+        for finish in (["sync"], ["add", "ios"], ["add", "rev"]):
+            self.run_kits("add", "rev", cwd=a)
+            self.git(bare, "worktree", "remove", "--force", str(a))
+            (self.kits / "mcp.json").write_text(json.dumps({"ida": {"command": f"new for {finish}"}}))
+            self.run_kits(*finish, cwd=b)
+            if "rev" in finish:
+                self.run_kits("remove", "rev", cwd=b)
+            self.assertEqual(self.servers(bare), set(), finish)
+            self.assertEqual(json.loads((self.kits / "shared.json").read_text()), {})
+            self.git(bare, "worktree", "add", "-q", str(a), "a")
+            self.run_kits("sync")
+            self.assertEqual(self.servers(bare), set(), "a new worktree with the same name has no kits")
+
+    def test_a_server_that_stayed_on_for_a_worktree_goes_after_that_one_is_deleted(self):
+        bare, a, b = self.shared_worktrees()
+        for finish in (["remove", "rev"], ["sync"]):
+            self.run_kits("add", "rev", cwd=a); self.run_kits("add", "rev", cwd=b)
+            self.run_kits("remove", "rev", cwd=b)
+            self.assertEqual(self.servers(bare), {"ida"})
+            self.git(bare, "worktree", "remove", "--force", str(a))
+            self.assertIn("MCP servers turned off (ida)", self.run_kits(*finish, cwd=b).stdout)
+            self.assertEqual(self.servers(bare), set())
+            self.git(bare, "worktree", "add", "-q", str(a), "a")
+
+    def test_sync_waits_for_a_worktree_on_a_disconnected_disk(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        a.rename(self.home / "away")
+        self.run_kits("sync"); self.run_kits("add", "ios", cwd=b)
+        self.assertEqual(self.servers(bare), {"ida"})
+        (self.home / "away").rename(a)
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_that_the_user_put_in_place_of_a_shared_one_stays(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        self.git(bare, "worktree", "remove", "--force", str(a))
+        db = self.home / ".claude.json"
+        data = json.loads(db.read_text()); data["projects"][str(bare)]["mcpServers"] = {"ida": {"command": "mine"}}
+        db.write_text(json.dumps(data))
+        for command in (["sync"], ["add", "rev"], ["remove", "rev"]):
+            self.run_kits(*command, cwd=b)
+            self.assertEqual(json.loads(db.read_text())["projects"][str(bare)]["mcpServers"], {"ida": {"command": "mine"}})
+
+    def test_a_worktree_in_a_folder_that_got_another_case_is_not_another_worktree(self):
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        bare, old, new = self.home / "site.git", self.home / "projects", self.home / "Projects"
+        self.git(self.home, "clone", "-q", "--bare", str(self.p), str(bare)); old.mkdir()
+        self.git(bare, "worktree", "add", "-q", str(old / "a"), "-b", "a")
+        old.rename(new)
+        self.run_kits("add", "rev", cwd=new / "a")
+        self.assertNotIn("another worktree", self.run_kits("remove", "rev", cwd=new / "a").stdout)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_the_users_own_server_that_is_the_same_as_in_mcp_json_stays(self):
+        bare, a, b = self.shared_worktrees()
+        own = {"ida": {"command": "ida"}}
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(bare): {"mcpServers": own}}}))
+        for command in ("add", "remove"):
+            for tree in (a, b):
+                self.run_kits(command, "rev", cwd=tree)
+        self.run_kits("sync")
+        self.assertEqual(json.loads((self.home / ".claude.json").read_text())["projects"][str(bare)]["mcpServers"], own)
+
+    def test_the_users_own_server_in_a_shared_worktree_stays(self):
+        bare, a, b = self.shared_worktrees()
+        own = {"ida": {"command": "mine"}}
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(bare): {"mcpServers": own}}}))
+        for tree in (a, b):
+            self.run_kits("add", "rev", cwd=tree)
+        self.run_kits("sync")
+        for tree in (a, b):
+            self.run_kits("remove", "rev", cwd=tree)
+        self.assertEqual(json.loads((self.home / ".claude.json").read_text())["projects"][str(bare)]["mcpServers"], own)
+
+    def shared_servers(self, bare, value=None):
+        """The MCP servers of a bare repo's worktrees. With a value, the user changes them by hand."""
+        db = self.home / ".claude.json"
+        data = json.loads(db.read_text()) if db.exists() else {}
+        entry = data.setdefault("projects", {}).setdefault(str(bare), {})
+        if value is not None:
+            entry["mcpServers"] = value
+            db.write_text(json.dumps(data))
+        return entry.get("mcpServers", {})
+
+    def delete_worktree(self, bare, tree):
+        self.git(bare, "worktree", "remove", "--force", str(tree))
+
+    def record_of_0_4_3(self, tree, *servers):
+        """Version 0.4.3 kept shared servers in the worktree's own record, also when `claude mcp add` had failed."""
+        path = tree / ".claude/kits.local.json"
+        record = json.loads(path.read_text())
+        path.write_text(json.dumps({**record, "servers": dict.fromkeys(servers, "0" * 64)}))
+        (self.kits / "shared.json").unlink(missing_ok=True)
+
+    def test_sync_cleans_up_after_the_only_worktree(self):
+        bare, a, b = self.shared_worktrees()
+        self.delete_worktree(bare, b)
+        self.run_kits("add", "rev", cwd=a)
+        self.delete_worktree(bare, a)
+        self.assertIn(f"{bare}: MCP servers turned off (ida)", self.run_kits("sync").stdout)
+        self.assertEqual(self.servers(bare), set())
+        self.assertEqual(json.loads((self.kits / "shared.json").read_text()), {})
+        self.assertEqual(self.run_kits("sync").stdout.count("ida"), 0)
+
+    def test_sync_cleans_up_after_the_only_worktree_of_a_submodule(self):
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        parent, tree = self.repo("parent"), self.home / "tree"
+        self.git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.p), "sub")
+        hook = parent / ".git/modules/sub/hooks/post-checkout"
+        hook.parent.mkdir(exist_ok=True); hook.write_text(f"#!/bin/sh\ntouch '{self.home}/hook-ran'\n"); hook.chmod(0o755)
+        self.git(parent / "sub", "worktree", "add", "-q", str(tree), "-b", "w")
+        (self.home / "hook-ran").unlink()
+        self.run_kits("add", "rev", cwd=tree)
+        folder = parent / ".git/modules/sub"
+        self.assertEqual(self.servers(folder), {"ida"})
+        self.delete_worktree(parent / "sub", tree)
+        self.run_kits("sync")
+        self.assertEqual(self.servers(folder), set())
+        out = subprocess.run(["git", "-C", str(parent / "sub"), "worktree", "list"], capture_output=True, text=True).stdout
+        self.assertEqual(len(out.splitlines()), 1, "the worktree that kits made for this is gone")
+        self.assertFalse((self.home / "hook-ran").exists(), "no hook of the repo runs")
+
+    def test_an_interrupted_clean_up_can_be_repeated(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        self.delete_worktree(bare, a)
+        (self.home / "mcp-broken").touch()
+        failed = self.run_kits("sync", ok=False)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(f"{bare}: claude mcp remove ida failed", failed.stderr)
+        self.assertEqual(self.servers(bare), {"ida"})
+        (self.home / "mcp-broken").unlink()
+        self.run_kits("sync")
+        self.assertEqual(self.servers(bare), set())
+        self.assertFalse((b / ".claude").exists(), "a worktree without kits gets no files")
+
+    def test_an_interrupted_change_of_shared_servers_can_be_finished(self):
+        broken = self.home / "mcp-broken"
+        for first, retry, expected in (("add", ["add", "rev"], {"ida"}), ("add", ["sync"], {"ida"}), ("add", ["remove", "rev"], set()),
+                                       ("remove", ["remove", "rev"], set()), ("remove", ["sync"], {"ida"})):
+            with self.subTest(first=first, retry=retry):
+                bare, a, b = self.shared_worktrees() if not (self.home / "site.git").exists() else (bare, a, b)
+                if first == "remove":
+                    self.run_kits("add", "rev", cwd=a)
+                broken.touch()
+                self.assertEqual(self.run_kits(first, "rev", cwd=a, ok=False).returncode, 1)
+                broken.unlink()
+                self.run_kits(*retry, cwd=a)
+                self.assertEqual(self.servers(bare), expected)
+                self.run_kits("remove", "rev", cwd=a)
+                self.assertEqual(self.servers(bare), set())
+
+    def test_a_new_definition_arrives_after_an_interrupted_sync(self):
+        bare, a, b = self.shared_worktrees()
+        for tree in (a, b):
+            self.run_kits("add", "rev", cwd=tree)
+        (self.kits / "mcp.json").write_text('{"ida": {"command": "new"}}')
+        (self.home / "mcp-broken").touch()
+        self.assertEqual(self.run_kits("sync", ok=False).returncode, 1)
+        (self.home / "mcp-broken").unlink()
+        self.delete_worktree(bare, a)
+        self.run_kits("sync")
+        self.assertEqual(self.shared_servers(bare)["ida"]["command"], "new")
+        self.run_kits("remove", "rev", cwd=b)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_comes_back_if_kits_stops_between_its_removal_and_its_new_definition(self):
+        bare, a, b = self.shared_worktrees()
+        for tree in (a, b):
+            self.run_kits("add", "rev", cwd=tree)
+        (self.kits / "mcp.json").write_text('{"ida": {"command": "new"}}')
+        fake = self.home / "bin/claude"
+        fake.write_text(FAKE_CLAUDE.replace("a = sys.argv[1:]\n", 'a = sys.argv[1:]\nif "add-json" in a: sys.exit("boom")\n'))
+        self.assertEqual(self.run_kits("sync", ok=False).returncode, 1)
+        self.assertEqual(self.servers(bare), set())
+        fake.write_text(FAKE_CLAUDE)
+        self.delete_worktree(bare, a)
+        self.run_kits("sync")
+        self.assertEqual(self.shared_servers(bare)["ida"]["command"], "new")
+
+    def test_a_kit_in_the_bare_folder_keeps_its_server(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        self.delete_worktree(bare, a)
+        self.run_kits("add", "rev", cwd=bare)
+        for command in (["sync"], ["sync"], ["add", "ios"], ["add", "rev"]):
+            self.run_kits(*command, cwd=b)
+            self.assertEqual(self.servers(bare), {"ida"}, command)
+        self.assertIn("a kit in another worktree uses them: ida", self.run_kits("remove", "rev", cwd=b).stdout)
+        self.assertEqual(self.servers(bare), {"ida"})
+        self.run_kits("remove", "rev", cwd=bare)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_worktree_without_kits_never_stops_the_clean_up(self):
+        bare, a, b = self.shared_worktrees()
+        outside = self.home / "outside"; outside.mkdir()
+        self.run_kits("add", "rev", cwd=a)
+        (b / ".claude").symlink_to(outside)
+        self.delete_worktree(bare, a)
+        self.run_kits("sync")
+        self.assertEqual(self.servers(bare), set())
+        self.assertEqual(list(outside.iterdir()), [])
+        self.git(bare, "worktree", "add", "-q", str(a), "a")
+        self.run_kits("add", "rev", cwd=a)
+        (b / ".claude").unlink(); (b / ".claude").mkdir()
+        (b / ".claude/settings.local.json").write_text("{ // comment")
+        self.delete_worktree(bare, a)
+        self.run_kits("sync")
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_that_the_user_removed_by_hand_is_no_longer_ours(self):
+        bare, a, b = self.shared_worktrees()
+        own = {"ida": {"command": "ida"}}
+        for is_deleted in (False, True):
+            self.run_kits("add", "rev", cwd=a)
+            self.shared_servers(bare, {})
+            if is_deleted:
+                self.delete_worktree(bare, a)
+            self.run_kits("sync")
+            self.assertEqual(self.servers(bare), set(), "sync does not bring it back")
+            self.shared_servers(bare, own)
+            self.run_kits("sync")
+            if not is_deleted:
+                self.assertIn("claude mcp remove ida --scope local", self.run_kits("remove", "rev", cwd=a).stdout)
+            self.assertEqual(self.shared_servers(bare), own)
+            self.shared_servers(bare, {})
+
+    def test_a_worktree_that_is_only_unreachable_still_uses_its_server(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a); self.run_kits("add", "rev", cwd=b)
+        away = self.home / "away"
+        self.addCleanup(lambda: [p.chmod(0o700) for p in (a, a / ".claude") if p.exists()])
+        def move(): a.rename(away)
+        def back(): away.rename(a)
+        for hide, show in ((lambda: (a / ".claude/kits.local.json").chmod(0), lambda: (a / ".claude/kits.local.json").chmod(0o600)),
+                           (lambda: (a / ".claude").chmod(0), lambda: (a / ".claude").chmod(0o700)),
+                           (lambda: a.chmod(0), lambda: a.chmod(0o700)), (move, back)):
+            hide()
+            self.run_kits("sync", ok=False)
+            self.assertIn("a kit in another worktree uses them: ida", self.run_kits("remove", "rev", cwd=b).stdout)
+            self.run_kits("add", "ios", cwd=b); self.run_kits("sync", ok=False)
+            self.assertEqual(self.servers(bare), {"ida"})
+            show()
+            self.run_kits("add", "rev", cwd=b)
+        self.run_kits("remove", "rev", cwd=b); self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_moved_worktree_keeps_its_server(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        for number, move in enumerate((lambda old, new: self.git(bare, "worktree", "move", str(old), str(new)),
+                                       lambda old, new: old.rename(new))):
+            new = self.home / f"moved {number}"
+            move(a, new); a = new
+            self.run_kits("sync"); self.run_kits("add", "ios", cwd=b)
+            self.assertEqual(self.servers(bare), {"ida"})
+            self.run_kits("add", "web", cwd=a)
+            self.assertTrue(self.sees(a))
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertFalse(self.sees(a))
+        self.assertEqual(self.servers(bare), set())
+
+    def sees(self, tree):
+        """Whether Claude Code has the server in this folder."""
+        env = {**os.environ, "HOME": str(self.home)}
+        return subprocess.run([str(self.home / "bin/claude"), "mcp", "get", "ida"], cwd=tree, env=env).returncode == 0
+
+    def test_a_worktree_moved_without_git_gets_its_server_back(self):
+        """Claude Code gives it a list of its own then. kits follows that, and leaves git's files alone."""
+        for number, (command, is_shared) in enumerate(((["add", "web"], False), (["add", "rev"], True), (["sync"], False))):
+            with self.subTest(command=command):
+                bare, a, b = self.shared_worktrees() if not number else (bare, a, b)
+                self.run_kits("add", "rev", cwd=a)
+                if is_shared:
+                    self.run_kits("add", "rev", cwd=b)
+                new = self.home / f"by hand {number}"; a.rename(new); old, a = a, new
+                noted = (bare / "worktrees/a/gitdir").read_text()
+                self.run_kits("sync")
+                self.assertEqual(self.servers(bare), {"ida"}, "out of reach is not deleted")
+                self.assertFalse(self.sees(a))
+                own = {"mine": {"command": "mine"}}
+                self.shared_servers(a, own)  # Claude Code was opened there
+                self.run_kits(*command, cwd=a)
+                self.assertTrue(self.sees(a))
+                self.assertEqual((self.servers(a), self.servers(bare)), ({"ida", "mine"}, {"ida"} if is_shared else set()))
+                self.assertEqual((bare / "worktrees/a/gitdir").read_text(), noted)
+                # after a repair by hand, it shares its servers again
+                self.git(a, "worktree", "repair")
+                self.run_kits("sync")
+                self.assertTrue(self.sees(a))
+                self.run_kits("remove", "rev", cwd=b)
+                self.assertTrue(self.sees(a))
+                self.run_kits("remove", "rev", cwd=a)
+                self.assertEqual(self.servers(bare), set())
+
+    def test_remove_in_a_worktree_moved_without_git(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        new = self.home / "new"; a.rename(new)
+        own = {"ida": {"command": "mine"}}
+        self.shared_servers(new, own)
+        self.run_kits("remove", "rev", cwd=new)
+        self.assertEqual((self.servers(bare), self.shared_servers(new)), (set(), own))
+
+    def test_a_worktree_in_the_place_of_another_keeps_its_branch(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        a.rename(self.home / "old"); b.rename(a)
+        (a / "staged").touch(); self.git(a, "add", "staged")
+        links = [bare / "worktrees/a/gitdir", bare / "worktrees/b/gitdir", a / ".git", self.home / "old/.git"]
+        def state():
+            status = subprocess.run(["git", "-C", str(a), "status", "--porcelain", "-b"], capture_output=True, text=True).stdout
+            return status, [link.read_text() for link in links]
+        before = state()
+        self.assertIn("## b", before[0])
+        for command in (["add", "rev"], ["sync"], ["remove", "rev"]):
+            self.run_kits(*command, cwd=a)
+            self.assertEqual(state(), before)
+
+    def test_an_update_keeps_the_server_of_a_worktree_that_was_moved_before(self):
+        bare, a, b = self.shared_worktrees()
+        new = self.home / "new"; a.rename(new)
+        self.run_kits("add", "web", cwd=new)
+        self.shared_servers(new, {"ida": {"command": "ida"}})
+        record = new / ".claude/kits.local.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "on": ["rev"], "applied_to": str(new)}))
+        self.record_of_0_4_3(new, "ida")
+        self.run_kits("sync"); self.run_kits("add", "ios", cwd=new)
+        self.assertTrue(self.sees(new))
+
+    def test_sync_names_a_server_of_version_0_4_3_that_its_kit_lost(self):
+        bare, a, b = self.shared_worktrees()
+        self.shared_servers(bare, {"ida": {"command": "ida"}})
+        self.run_kits("add", "rev", cwd=a)
+        self.record_of_0_4_3(a, "ida")
+        self.catalog({**CATALOG, "rev": {**CATALOG["rev"], "mcp": []}})
+        self.assertIn("claude mcp remove ida --scope local", self.run_kits("sync").stdout)
+        self.assertNotIn("claude mcp remove", self.run_kits("sync").stdout)
+
+    def test_a_copy_of_a_worktree_is_a_project_of_its_own(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        copy = self.home / "copy"; shutil.copytree(a, copy)
+        self.run_kits("add", "web", cwd=copy)
+        self.assertEqual((self.servers(bare), self.servers(copy)), ({"ida"}, {"ida"}))
+        self.run_kits("remove", "rev", cwd=copy)
+        self.assertEqual((self.servers(bare), self.servers(copy)), ({"ida"}, set()))
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_clean_up_leaves_the_users_worktree_and_survives_a_damaged_one(self):
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        parent = self.repo("parent")
+        self.git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.p), "sub")
+        sub, folder = parent / "sub", parent / ".git/modules/sub"
+        tree, own, damaged = self.home / "tree", self.home / "kits-temporary", self.home / "damaged"
+        for path in (tree, own, damaged):
+            self.git(sub, "worktree", "add", "-q", str(path), "-b", path.name)
+        self.run_kits("add", "rev", cwd=tree)
+        self.delete_worktree(sub, tree)
+        (damaged / ".git").write_bytes(b"\xff\x00\xfe")
+        self.run_kits("sync")
+        self.assertEqual(self.servers(folder), set())
+        self.git(own, "status")
+
+    def test_a_moved_bare_repo_gets_its_servers_again(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        new = self.home / "new.git"; bare.rename(new)
+        self.run_kits("sync")
+        self.git(new, "worktree", "repair", str(a), str(b))
+        self.run_kits("add", "rev", cwd=a)
+        self.assertEqual(self.servers(new), {"ida"})
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(new), set())
+
+    def test_a_failed_add_of_version_0_4_3_does_not_make_a_server_ours(self):
+        bare, a, b = self.shared_worktrees()
+        for own in ({"ida": {"command": "mine"}}, {"ida": {"command": "ida"}}):
+            self.shared_servers(bare, own)
+            self.run_kits("add", "rev", cwd=a)
+            self.record_of_0_4_3(a, "ida")
+            out = self.run_kits("remove", "rev", cwd=a).stdout
+            self.assertIn("claude mcp remove ida --scope local", out)
+            self.assertEqual(self.shared_servers(bare), own)
+
+    def test_a_server_from_version_0_4_3_stays_on_until_the_user_removes_it(self):
+        bare, a, b = self.shared_worktrees()
+        self.shared_servers(bare, {"ida": {"command": "ida"}})
+        for tree in (a, b):
+            self.run_kits("add", "rev", cwd=tree)
+        for tree in (a, b):
+            self.record_of_0_4_3(tree, "ida")
+        out = self.run_kits("sync").stdout
+        self.assertIn("claude mcp remove ida --scope local", out)
+        self.assertNotIn("claude mcp remove", self.run_kits("sync").stdout, "it says so once")
+        self.shared_servers(bare, {})
+        self.run_kits("add", "rev", cwd=b)  # as the message says. Now it is ours, and a uses it too.
+        self.run_kits("remove", "rev", cwd=b)
+        self.assertEqual(self.servers(bare), {"ida"})
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_damaged_file_of_shared_servers_is_named_and_kept(self):
+        bare, a, b = self.shared_worktrees()
+        shared = self.kits / "shared.json"
+        self.run_kits("add", "rev", cwd=a); self.run_kits("add", "ios")
+        for text in ("", "[]", json.dumps({str(bare): []}), json.dumps({str(bare): {"servers": []}}), json.dumps({str(bare): {"users": {"a": 1}}})):
+            shared.write_text(text)
+            for command, where in ((["sync"], self.p), (["remove", "rev"], a)):
+                r = self.run_kits(*command, cwd=where, ok=False)
+                self.assertEqual((r.returncode, r.stderr.count("Traceback")), (1, 0), text)
+                self.assertIn(str(shared), r.stderr)
+            self.assertEqual((shared.read_text(), self.servers(bare)), (text, {"ida"}))
+        self.run_kits("add", "web")  # a project that shares nothing does not need the file
+        shared.chmod(0); self.addCleanup(shared.chmod, 0o600)
+        self.assertEqual(self.run_kits("remove", "rev", cwd=a, ok=False).returncode, 1)
+        self.assertEqual(self.servers(bare), {"ida"})
+
+    def test_shared_servers_of_a_repo_behind_a_link(self):
+        code, disk = self.home / "code", self.home / "disk"; code.mkdir()
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        bare, tree = code / "site.git", code / "tree"
+        self.git(self.home, "clone", "-q", "--bare", str(self.p), str(bare))
+        self.git(bare, "worktree", "add", "-q", str(tree), "-b", "other")
+        self.run_kits("add", "rev", cwd=tree)
+        code.rename(disk); code.symlink_to(disk)
+        for _ in range(2):
+            self.run_kits("sync")
+            self.assertEqual(self.servers(bare), {"ida"})
+        self.run_kits("remove", "rev", cwd=tree)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_kit_brings_its_server_along_when_a_project_becomes_a_worktree(self):
+        self.run_kits("add", "rev")
+        bare, a, b = self.shared_worktrees()
+        shutil.copytree(self.p / ".claude", a / ".claude")
+        self.run_kits("add", "web", cwd=a)
+        self.assertEqual(self.servers(bare), {"ida"})
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_from_version_0_4_3_comes_back_after_a_move(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        self.record_of_0_4_3(a, "ida")
+        new, moved = self.home / "new.git", self.home / "moved"
+        bare.rename(new); a.rename(moved)
+        self.git(new, "worktree", "repair", str(moved), str(b))
+        self.run_kits("add", "web", cwd=moved)
+        self.assertEqual(self.servers(new), {"ida"})
+
+    def test_sync_cleans_up_after_a_deleted_submodule(self):
+        self.git(self.p, "commit", "-qm", "x", "--allow-empty")
+        parent, tree = self.repo("parent"), self.home / "tree"
+        self.git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.p), "sub")
+        self.git(parent / "sub", "worktree", "add", "-q", str(tree), "-b", "w")
+        self.run_kits("add", "rev", cwd=tree)
+        self.delete_worktree(parent / "sub", tree)
+        self.git(parent, "rm", "-qf", "sub")
+        folder = parent / ".git/modules/sub"
+        (folder / "worktrees/kits-tmp-abc").mkdir(parents=True)  # from a run that was killed
+        self.run_kits("sync")
+        self.assertEqual(self.servers(folder), set())
+        self.assertFalse((folder / "worktrees").exists())
+
+    def test_sync_cleans_up_where_git_refuses_bare_repos(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        self.delete_worktree(bare, a)
+        (self.home / ".gitconfig").write_text("[safe]\n\tbareRepository = explicit\n")
+        self.run_kits("sync")
+        self.assertEqual(self.servers(bare), set())
+
+    def test_a_server_that_the_user_edited_stays_on_and_kits_says_so(self):
+        bare, a, b = self.shared_worktrees()
+        self.run_kits("add", "rev", cwd=a)
+        edited = {"ida": {"command": "ida", "env": {"KEY": "x"}}}
+        self.shared_servers(bare, edited)
+        out = self.run_kits("remove", "rev", cwd=a).stdout
+        self.assertIn("changed", out); self.assertIn("claude mcp remove ida --scope local", out)
+        self.assertEqual(self.shared_servers(bare), edited)
+
+    def test_the_message_names_the_worktree_that_still_uses_a_server(self):
+        bare, a, b = self.shared_worktrees()
+        for tree in (a, b):
+            self.run_kits("add", "rev", cwd=tree)
+        shutil.rmtree(a / ".claude")  # as `git clean -fdx` does
+        self.assertIn(f"uses them: ida (in {a})", self.run_kits("remove", "rev", cwd=b).stdout)
+        self.run_kits("remove", "rev", cwd=a)
+        self.assertEqual(self.servers(bare), set())
+
+    def test_two_kits_and_two_worktrees_share_a_server(self):
+        bare, a, b = self.shared_worktrees()
+        self.catalog({**CATALOG, "dbg": {"about": "d", "mcp": ["ida"]}})
+        self.run_kits("add", "rev", "dbg", cwd=a); self.run_kits("add", "dbg", cwd=b)
+        self.run_kits("remove", "rev", cwd=a); self.delete_worktree(bare, a); self.run_kits("sync")
+        self.assertEqual(self.servers(bare), {"ida"})
+        self.catalog(CATALOG); self.run_kits("sync")
+        self.assertEqual(self.servers(bare), set(), "the kit is gone from kits.json")
+
+    def test_a_worktree_that_kits_may_not_read_does_not_stop_the_others(self):
+        bare, a, b = self.shared_worktrees()
+        a.chmod(0); self.addCleanup(a.chmod, 0o700)
+        self.run_kits("add", "rev", cwd=b); self.run_kits("remove", "rev", cwd=b)
+        self.assertEqual(self.servers(bare), set())
 
     def test_add_in_worktree_changes_the_main_checkout(self):
         (self.p / "Package.swift").touch()
