@@ -8,6 +8,7 @@ const ADDED = '/repo: kits on: web\nPlugins: run /reload-plugins. If a plugin\'s
 
 test('reloads once, when the turn that changed a kit ends', async ($, on) => {
   const runs: string[] = []
+  on('session.surfaces', () => ({ value: ['terminal'] }))
   on('tool.call', () => ({ result: {}, text: ADDED }))
   on('command.run', (_, e) => {
     runs.push(e.command)
@@ -26,6 +27,7 @@ test('reloads once, when the turn that changed a kit ends', async ($, on) => {
 
 test('reloads for a kit that has only an MCP server', async ($, on) => {
   const runs: string[] = []
+  on('session.surfaces', () => ({ value: ['terminal'] }))
   on('tool.call', () => ({ result: {}, text: MCP_ONLY }))
   on('command.run', (_, e) => {
     runs.push(e.command)
@@ -37,6 +39,25 @@ test('reloads for a kit that has only an MCP server', async ($, on) => {
   await $.session.state({ status: 'idle' })
   expect(runs).toEqual(['reload-plugins'])
 })
+
+for (const surfaces of [['desktop'], []] as const) {
+  test(`asks the user to reload where a mod cannot: ${surfaces.join() || 'no surface'}`, async ($, on) => {
+    const runs: string[] = []
+    on('session.surfaces', () => ({ value: surfaces }))
+    on('tool.call', () => ({ result: {}, text: ADDED }))
+    on('command.run', (_, e) => {
+      runs.push(e.command)
+      return { text: '' }
+    })
+    on('session.state', (_, e) => ({ status: e.status }))
+
+    const ran = await $.tool.call({ tool: 'Bash', command: 'kits add web' })
+    expect(ran.context?.join()).toContain('Ask the user to type /reload-plugins')
+    expect(ran.context?.join()).not.toContain('by itself')
+    await $.session.state({ status: 'idle' })
+    expect(runs).toEqual([])
+  })
+}
 
 test('leaves other commands alone', async ($, on) => {
   const runs: string[] = []

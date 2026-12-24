@@ -10,7 +10,7 @@ When no kit matches a project that uses a specialist stack, such as a game engin
 
 ## Install
 
-You need macOS or Linux, a current version of Claude Code (this plugin was tested with 2.1.354), git 2.31 or later, and [uv](https://docs.astral.sh/uv/), which runs the `kits` command.
+You need macOS or Linux, a current version of Claude Code (this plugin was tested with 2.1.355), git 2.31 or later, and [uv](https://docs.astral.sh/uv/), which runs the `kits` command.
 
 ```
 /plugin marketplace add RichardJSun/claude-kits
@@ -22,7 +22,7 @@ The plugin has four parts:
 - The `kits` command turns kits on and off.
 - The `project-kits` skill teaches Claude to use the command.
 - A hook checks at the start of each session whether the project's files match a kit, so that Claude can offer it.
-- A [mod](https://code.claude.com/docs/en/plugins/mods/overview), which is a plugin part that changes how Claude Code itself works, reloads plugins after Claude turns a kit on or off. It also runs `kits` when a session starts, to find out which connectors to keep off and which [rules](#rules) to load.
+- A [mod](https://code.claude.com/docs/en/plugins/mods/overview), which is a plugin part that changes how Claude Code itself works, reloads plugins after Claude turns a kit on or off in the terminal. It also runs `kits` when a session starts, to find out which connectors to keep off and which [rules](#rules) to load.
 
 Start a new session and ask Claude: "Load the project-kits skill and sort my setup into kits."
 
@@ -50,12 +50,12 @@ When a change takes effect in an open session:
 | Part of the kit | Claude runs `kits` | You run `kits` yourself |
 | --- | --- | --- |
 | Skills | At once | At once |
-| Plugins | When Claude's reply ends | After `/reload-plugins` |
-| MCP servers | On: when Claude's reply ends. Off: in a new session. | On: after `/reload-plugins`. Off: in a new session. |
+| Plugins | In the terminal: when Claude's reply ends. In the desktop app: after `/reload-plugins`. | After `/reload-plugins` |
+| MCP servers | On: at the same time as plugins. Off: in a new session. | On: after `/reload-plugins`. Off: in a new session. |
 | Connectors | On: at once. Off: in a new session. | In a new session |
 | Rules | From your next message | In a new session |
 
-When Claude runs `kits`, the mod runs `/reload-plugins` for you. In a long conversation, Claude Code can ask you to confirm by typing `/reload-plugins --force`. If your organization blocks mods, the last column applies, all connectors are always on, and the rules in kits do not load.
+In the terminal, the mod runs `/reload-plugins` for you when Claude runs `kits`. In a long conversation, Claude Code can ask you to confirm by typing `/reload-plugins --force`. In the desktop app, Claude Code does not let a mod run this command, so Claude asks you to type it. If your organization blocks mods, plugins and MCP servers change as the last column says, all connectors are always on, and the rules in kits do not load.
 
 To undo a `dismiss`, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
 

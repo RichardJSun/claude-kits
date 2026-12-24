@@ -10,6 +10,11 @@ const RELOAD_NOTE =
   'The kits plugin runs /reload-plugins by itself when this reply ends. Do not ask the user to run it. ' +
   'Tell them that plugin changes and added MCP servers take effect from their next message.'
 
+const ASK_FOR_RELOAD =
+  'The kits plugin cannot reload plugins in this app. Ask the user to type /reload-plugins. ' +
+  'Tell them that plugin changes and added MCP servers take effect after that, and that an MCP server that is still ' +
+  'missing then needs a new session.'
+
 const RULES_NOTE =
   'The kits plugin applies this change to the rules from the next message of the user. ' +
   'Do not ask the user to start a new session for it.'
@@ -132,8 +137,9 @@ export const register: Register = on => {
     if (ran.deny !== undefined) return ran
     const context = [...(ran.context ?? [])]
     if (NEEDS_RELOAD.test(ran.text ?? '')) {
-      isPending = true
-      context.push(RELOAD_NOTE)
+      // An app that runs Claude Code, such as the desktop app, refuses this command from a mod, but the user can type it.
+      isPending = (await $.session.surfaces()).includes('terminal')
+      context.push(isPending ? RELOAD_NOTE : ASK_FOR_RELOAD)
     }
     // Without a difference, the change was for another project, and what `kits` printed says to start a new session.
     if (RULES_CHANGED.test(ran.text ?? '') && JSON.stringify(await runKits($, 'rules')) !== lastRules) {

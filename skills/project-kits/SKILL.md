@@ -18,6 +18,7 @@ A hook runs at the start of each session. If its note says that kits match, foll
 3. When the user agrees, run `kits add <kit>...`. If they turn down a kit, run `kits dismiss <kit>...`. If they want no more offers in this project, run `kits dismiss` without a name. If they do not answer, do not dismiss the kit. To undo a dismissal, delete the `dismissed` entry in the project's `.claude/kits.local.json`.
 4. Tell the user which kits are on and when the change takes effect. This plugin's mod can add notes to the result of `kits add`:
    - A note says that the plugin runs `/reload-plugins` by itself: tell the user that the change takes effect from their next message. In a long conversation, Claude Code may first ask them to type `/reload-plugins --force`.
+   - A note says that the plugin cannot reload plugins in this app: ask the user to type `/reload-plugins`, and tell them that the change takes effect after that.
    - A note says that a connector is on: its tools are ready now.
    - A note says that a change to the rules applies: it takes effect from the user's next message.
    - For anything that has no note, pass on the step that `kits add` prints.
@@ -146,4 +147,4 @@ A plugin's skills turn on and off together. If the user needs only a few skills 
 
 ## Account plugins from claude.ai
 
-Plugins that the user turned on in their claude.ai account also load in Claude Code. The terminal loads them as `<name>@synced`. The Claude desktop app loads them as `<name>@inline`. To put one in a kit, list both names in its `plugins`, so that the kit works in both apps. `kits sync` never reports these names as missing. New account plugins are on at first. Connectors are separate from these plugins and go in a kit's `mcp` list.
+Plugins that the user turned on in their claude.ai account also load in Claude Code. The terminal loads them as `<name>@synced`. The Claude desktop app loads them as `<name>@inline`. To put one in a kit, list both names in its `plugins`, so that the kit works in both apps, and run `kits sync`. `kits sync` never reports these names as missing. New account plugins are on at first. Connectors are separate from these plugins and go in a kit's `mcp` list.
